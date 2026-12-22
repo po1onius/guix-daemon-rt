@@ -5,6 +5,7 @@ use crate::{checked, ffi, process, store, Fallible};
 const USER: i32 = 0x10000000;
 const GUEST_KVM: u32 = 40000;
 
+#[partial]
 #[unconfined]
 pub fn kvm() -> Option<u32> {
     if !fs::exists("/dev/kvm").ok()? { return None; }
@@ -18,6 +19,7 @@ pub fn kvm() -> Option<u32> {
     None
 }
 
+#[partial]
 #[unconfined]
 fn map_extra(mut ready: PipeReader, pid: i32, gid: u32, guest: u32, extra: u32) -> Fallible<()> {
     let mut token = [0u8; 1];
@@ -33,6 +35,7 @@ fn map_extra(mut ready: PipeReader, pid: i32, gid: u32, guest: u32, extra: u32) 
     process::exec(&mapper, &argv, &process::environment())
 }
 
+#[partial]
 #[unconfined]
 pub fn enter(user: u32, group: u32, kvm: Option<u32>) -> Fallible<Option<u32>> {
     let uid = ffi::getuid();
@@ -55,7 +58,7 @@ pub fn enter(user: u32, group: u32, kvm: Option<u32>) -> Fallible<Option<u32>> {
         if child.wait(true)? == Some(0) {
             mapped = Some(GUEST_KVM);
         } else {
-            eprintln!("无法映射 kvm 辅助组，将仅映射主组");
+            diagnostic!("无法映射 kvm 辅助组，将仅映射主组");
         }
     }
     if mapped.is_none() {

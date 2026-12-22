@@ -119,8 +119,17 @@ proof=(--spec "Lib.antt=$src/specs/Lib.antt" --antt "Lib.antt=$src/proofs/Lib.an
        --antt "Invariants.antt=$src/proofs/Invariants.antt")
 
 check_daemon() {
-    printf '正在验证 guix-daemon 的全部函数\n'
+    local mark
+    for mark in '#![total]' '#![never_panics]'; do
+        if ! grep -Fxq "$mark" "$main"; then
+            printf 'guix-daemon 入口文件缺少 %s 默认契约\n' "$mark" >&2
+            exit 1
+        fi
+    done
+    printf '正在验证 guix-daemon 的全部函数，要求无 panic，除 #[partial] 外还要求终止\n'
     "$compiler" theorem "${app[@]}" "${checked[@]}" "${interfaces[@]}" "${contracts[@]}" "${proof[@]}" --output "$out/daemon.theorem" "$main"
+    printf '正在检查 guix-daemon 定理中的 MIR 类型和静态初始化\n'
+    "$compiler" typing "${app[@]}" "${checked[@]}" "${contracts[@]}" --output "$out/daemon.typing" "$out/daemon.theorem"
 }
 
 build_daemon() {
@@ -137,12 +146,20 @@ build_daemon() {
     "${CC:-cc}" -O2 -Wall -Wextra -std=gnu11 ${CPPFLAGS--DHAVE_BZLIB_H} ${CFLAGS:-} "$out/imports.o" "$src"/ffi/*.c ${LDFLAGS:-} -o "$out/image" ${LIBS:--lsqlite3 -lgcrypt -lz -lbz2} -pthread
     printf '正在核对最终证明和 FFI 假设\n'
     "$compiler" verdict "$@" "${app[@]}" "${checked[@]}" --output "$out/guix-daemon" --image "$out/image" "${axioms[@]}" --foreign-stack 524288 "${theorems[@]}" "$out/daemon.theorem"
-    sed -En '/^axiom /{s/^axiom daemon::ffi::([a-zA-Z_][a-zA-Z0-9_]*), of the symbol `\1`$/\1/;p;}' "$out/guix-daemon.axioms" | sort > "$out/ffi.used"
+    awk -v RS='' '/^axiom / {
+        if ($0 !~ /\n    #\[never_panics\]\n/) {
+            print "外部假设缺少 #[never_panics] 契约", $2 > "/dev/stderr"
+            exit 1
+        }
+        print substr($0, 1, index($0, "\n") - 1)
+    }' "$out/guix-daemon.axioms" |
+        sed -E 's/^axiom daemon::ffi::([a-zA-Z_][a-zA-Z0-9_]*), of the symbol `\1`$/\1/' |
+        sort > "$out/ffi.used"
     if [[ ! -s "$out/ffi.declared" ]] || ! cmp "$out/ffi.declared" "$out/ffi.used"; then
         printf '验证器的外部假设与 FFI 声明不一致\n' >&2
         exit 1
     fi
-    printf '已核对 %s 条外部 C 接口声明\n' "$(wc -l < "$out/ffi.used")"
+    printf '已核对 %s 条外部 C 接口声明及其无 panic 假设\n' "$(wc -l < "$out/ffi.used")"
 }
 
 case "$1" in

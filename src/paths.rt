@@ -8,10 +8,11 @@ pub struct Digest {
 }
 
 impl Drop for Digest {
+    #[partial]
     fn drop(&mut self) { ffi::guix_md_close(self.id); }
 }
 
-#[never_panics]
+#[total]
 pub fn algorithm_id(name: &str) -> Option<i32> {
     Some(match name {
         "md5" => 1,
@@ -26,17 +27,20 @@ pub fn algorithm_id(name: &str) -> Option<i32> {
 }
 
 impl Digest {
+    #[partial]
     pub fn new(algorithm: &str) -> Fallible<Digest> {
         let algo = algorithm_id(algorithm).ok_or_else(|| format!("unknown hash algorithm '{algorithm}'"))?;
         let id = checked(ffi::guix_md_open(algo), "创建摘要上下文")?.cast_unsigned();
         Ok(Digest { id, size: 0 })
     }
 
+    #[partial]
     pub fn update(&mut self, data: &[u8]) {
         ffi::guix_md_write(self.id, data);
         self.size = self.size.saturating_add(data.len() as u64);
     }
 
+    #[partial]
     pub fn finish(&self) -> Fallible<Vec<u8>> {
         let mut bytes = [0u8; 64];
         let n = checked(ffi::guix_md_read(self.id, &mut bytes), "读取摘要")?.cast_unsigned() as usize;
@@ -45,17 +49,19 @@ impl Digest {
     }
 }
 
+#[partial]
 pub fn hash(algo: &str, data: &[u8]) -> Fallible<Vec<u8>> {
     let mut digest = Digest::new(algo)?;
     digest.update(data);
     digest.finish()
 }
 
+#[partial]
 pub fn sha256(data: &[u8]) -> Fallible<String> {
     Ok(hex(&hash("sha256", data)?))
 }
 
-#[never_panics]
+#[total]
 pub fn hex(bytes: &[u8]) -> String {
     let digits = b"0123456789abcdef";
     let mut result = String::new();
@@ -66,14 +72,14 @@ pub fn hex(bytes: &[u8]) -> String {
     result
 }
 
-#[never_panics]
+#[total]
 pub fn base32(bytes: &[u8]) -> String {
     let mut result = Vec::new();
     let mut bits = 0u32;
     let mut word = 0u16;
     for &byte in bytes {
-        word |= (byte as u16).wrapping_shl(bits);
-        bits = bits.saturating_add(8);
+        word |= (byte as u16) << bits;
+        bits += 8;
         while bits >= 5 {
             result.push(ALPHABET[word as usize % 32] as char);
             word >>= 5;
@@ -135,7 +141,7 @@ pub fn prefix(data: &[u8]) -> bool
     data.len() == 32 && digits(data)
 }
 
-#[never_panics]
+#[total]
 pub fn direct<'a>(store: &str, path: &'a str) -> Option<&'a str> {
     let base = path.strip_prefix(store)?.strip_prefix('/')?;
     if base.is_empty() || base == "." || base == ".." || base.contains('/') || base.contains('\0') {
@@ -144,19 +150,19 @@ pub fn direct<'a>(store: &str, path: &'a str) -> Option<&'a str> {
     Some(base)
 }
 
-#[never_panics]
+#[total]
 pub fn name<'a>(store: &str, path: &'a str) -> Option<&'a str> {
     let (part, name) = direct(store, path)?.split_once('-')?;
     if prefix(part.as_bytes()) && valid_name(name) { Some(name) } else { None }
 }
 
-#[never_panics]
+#[total]
 pub fn validate(store: &str, path: &str) -> Fallible<()> {
     if name(store, path).is_some() { return Ok(()); }
     Err(format!("path `{path}' is not a valid store path").into())
 }
 
-#[never_panics]
+#[total]
 fn name_error(name: &str) -> crate::Failure {
     if name.is_empty() { return "empty string is not a valid name".into(); }
     if name.starts_with('.') {
@@ -170,17 +176,24 @@ fn name_error(name: &str) -> crate::Failure {
     format!("invalid name: `{name}'").into()
 }
 
-pub fn make(store: &str, kind: &str, hash_hex: &str, name: &str) -> Fallible<String> {
-    if !valid_name(name) { return Err(name_error(name)); }
-    let data = format!("{kind}:sha256:{hash_hex}:{store}:{name}");
-    let digest = hash("sha256", data.as_bytes())?;
+#[total]
+fn compress_hash(digest: &[u8]) -> String {
     let mut short = [0u8; 20];
     for (i, &byte) in digest.iter().enumerate() {
         short[i % 20] ^= byte;
     }
-    Ok(format!("{store}/{}-{name}", base32(&short)))
+    base32(&short)
 }
 
+#[partial]
+pub fn make(store: &str, kind: &str, hash_hex: &str, name: &str) -> Fallible<String> {
+    if !valid_name(name) { return Err(name_error(name)); }
+    let data = format!("{kind}:sha256:{hash_hex}:{store}:{name}");
+    let digest = hash("sha256", data.as_bytes())?;
+    Ok(format!("{store}/{}-{name}", compress_hash(&digest)))
+}
+
+#[partial]
 pub fn fixed(store: &str, recursive: bool, algorithm: &str, digest: &str, name: &str) -> Fallible<String> {
     if recursive && algorithm == "sha256" {
         return make(store, "source", digest, name);
@@ -190,6 +203,7 @@ pub fn fixed(store: &str, recursive: bool, algorithm: &str, digest: &str, name: 
     make(store, "output:out", &sha256(key.as_bytes())?, name)
 }
 
+#[partial]
 pub fn text(store: &str, name: &str, digest: &str, refs: &[String]) -> Fallible<String> {
     let mut kind = "text".to_string();
     for path in refs {
@@ -199,7 +213,7 @@ pub fn text(store: &str, name: &str, digest: &str, refs: &[String]) -> Fallible<
     make(store, &kind, digest, name)
 }
 
-#[never_panics]
+#[total]
 pub fn unhex(text: &str) -> Fallible<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut high = None;

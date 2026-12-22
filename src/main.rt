@@ -1,4 +1,12 @@
+#![total]
+#![never_panics]
 #![targets("x86_64-linux")]
+
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 mod config;
 mod ffi;
@@ -32,27 +40,27 @@ pub struct Failure {
 pub type Fallible<T> = Result<T, Failure>;
 
 impl From<String> for Failure {
-    #[never_panics]
+    #[total]
     fn from(message: String) -> Failure {
         Failure { message, status: 1 }
     }
 }
 
 impl From<&str> for Failure {
-    #[never_panics]
+    #[total]
     fn from(message: &str) -> Failure {
         message.to_string().into()
     }
 }
 
 impl From<std::io::Error> for Failure {
-    #[never_panics]
+    #[total]
     fn from(error: std::io::Error) -> Failure {
         error.to_string().into()
     }
 }
 
-#[never_panics]
+#[total]
 fn checked(result: i32, operation: &str) -> Fallible<i32> {
     if result < 0 {
         let error = std::io::Error::from_raw_os_error(result.saturating_neg());
@@ -62,21 +70,29 @@ fn checked(result: i32, operation: &str) -> Fallible<i32> {
     }
 }
 
+#[partial]
 #[unconfined]
 fn run() -> Fallible<()> {
-    let Some(settings) = config::parse()? else { return Ok(()) };
-    if !ffi::guix_init() {
-        return Err("无法初始化 libgcrypt".into());
+    match config::parse()? {
+        config::Command::Version => writeln!(std::io::stdout(), "guix-daemon (GNU Guix) {}", env!("VERSION"))?,
+        config::Command::Help => writeln!(std::io::stdout(), "{}", include_str!("usage.txt"))?,
+        config::Command::Serve(settings) => {
+            if !ffi::guix_init() {
+                return Err("无法初始化 libgcrypt".into());
+            }
+            return net::serve(settings);
+        }
     }
-    net::serve(settings)
+    Ok(())
 }
 
+#[partial]
 #[unconfined]
 fn main() -> u8 {
     match run() {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("guix-daemon: 服务或会话运行失败，{}", error.message);
+            diagnostic!("guix-daemon: 服务或会话运行失败，{}", error.message);
             1
         }
     }

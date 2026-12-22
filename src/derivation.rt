@@ -26,14 +26,18 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    #[never_panics]
-    fn expect(&mut self, token: &str) -> Fallible<()> {
+    #[total]
+    fn expect(&mut self, token: &str) -> Fallible<()>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
         self.rest = self.rest.strip_prefix(token).ok_or_else(|| format!("expected `{token}'"))?;
         Ok(())
     }
 
-    #[never_panics]
-    fn string(&mut self) -> Fallible<String> {
+    #[total]
+    fn string(&mut self) -> Fallible<String>
+        ensures { elim result [ Ok _ ↦ length self.new.rest.now < length self.old.rest.now | Err _ ↦ ⊤ ] }
+    {
         self.expect("\"")?;
         let mut value = String::new();
         let mut escaped = false;
@@ -55,8 +59,10 @@ impl Parser<'_> {
         Err("unterminated derivation string".into())
     }
 
-    #[never_panics]
-    fn more(&mut self, first: bool) -> Fallible<bool> {
+    #[total]
+    fn more(&mut self, first: bool) -> Fallible<bool>
+        ensures { length self.new.rest.now ≤ length self.old.rest.now }
+    {
         if let Some(rest) = self.rest.strip_prefix(']') {
             self.rest = rest;
             return Ok(false);
@@ -65,8 +71,10 @@ impl Parser<'_> {
         Ok(true)
     }
 
-    #[never_panics]
-    fn strings(&mut self, set: bool) -> Fallible<Vec<String>> {
+    #[total]
+    fn strings(&mut self, set: bool) -> Fallible<Vec<String>>
+        ensures { elim result [ Ok _ ↦ length self.new.rest.now ≤ length self.old.rest.now | Err _ ↦ ⊤ ] }
+    {
         self.expect("[")?;
         let mut items = Vec::new();
         while self.more(items.is_empty())? { items.push(self.string()?); }
@@ -77,7 +85,7 @@ impl Parser<'_> {
         Ok(items)
     }
 
-    #[never_panics]
+    #[total]
     fn parse(&mut self, store: &str) -> Fallible<Derivation> {
         self.expect("Derive([")?;
         let mut outputs = BTreeMap::new();
@@ -137,7 +145,7 @@ impl Parser<'_> {
     }
 }
 
-#[never_panics]
+#[total]
 fn quote(text: &str) -> String {
     let mut out = String::new();
     out.push('"');
@@ -155,7 +163,7 @@ fn quote(text: &str) -> String {
     out
 }
 
-#[never_panics]
+#[total]
 fn sequence(items: &[String]) -> String {
     let mut result = "[".to_string();
     for (i, item) in items.iter().enumerate() {
@@ -167,6 +175,7 @@ fn sequence(items: &[String]) -> String {
 }
 
 impl Derivation {
+    #[partial]
     #[unconfined]
     pub fn read(store: &str, file: &str) -> Fallible<Derivation> {
         paths::validate(store, file)?;
@@ -175,14 +184,14 @@ impl Derivation {
         Parser { rest: &text }.parse(store).map_err(|error| format!("error parsing derivation `{file}': {}", error.message).into())
     }
 
-    #[never_panics]
+    #[total]
     pub fn fixed(&self) -> Option<&Output> {
         if self.outputs.len() != 1 { return None; }
         let output = self.outputs.get("out")?;
         if output.digest.is_empty() { None } else { Some(output) }
     }
 
-    #[never_panics]
+    #[total]
     pub fn selected(&self, wanted: &[String]) -> Fallible<Vec<String>> {
         if wanted.is_empty() {
             return Ok(self.outputs.values().map(|out| out.path.clone()).collect());
@@ -195,10 +204,10 @@ impl Derivation {
         Ok(paths)
     }
 
-    fn modulo(&self, memo: &BTreeMap<String, String>, mask: bool) -> Fallible<String> {
+    #[total]
+    fn hash_input(&self, memo: &BTreeMap<String, String>, mask: bool) -> Fallible<String> {
         if let Some(output) = self.fixed() {
-            let key = format!("fixed:out:{}:{}:{}", output.algorithm, output.digest, output.path);
-            return paths::sha256(key.as_bytes());
+            return Ok(format!("fixed:out:{}:{}:{}", output.algorithm, output.digest, output.path));
         }
         let mut inputs = BTreeMap::new();
         for (path, names) in &self.inputs {
@@ -223,7 +232,12 @@ impl Derivation {
             text.push_str(&format!("({},{})", quote(key), quote(text_value)));
         }
         text.push_str("])");
-        paths::sha256(text.as_bytes())
+        Ok(text)
+    }
+
+    #[partial]
+    fn modulo(&self, memo: &BTreeMap<String, String>, mask: bool) -> Fallible<String> {
+        paths::sha256(self.hash_input(memo, mask)?.as_bytes())
     }
 }
 
@@ -234,6 +248,7 @@ enum Visit {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     fn input_hashes(&mut self, drv: &Derivation) -> Fallible<()> {
         let mut stack = Vec::new();
@@ -259,6 +274,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn register_drv(&mut self, path: &str) -> Fallible<()> {
         let drv = Derivation::read(&self.settings.store, path)?;

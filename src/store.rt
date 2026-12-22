@@ -15,12 +15,14 @@ pub enum Address {
 }
 
 #[derive(Drop)]
+#[partial]
 pub enum Payload {
     Inline(Vec<u8>),
     Staged(Stage),
 }
 
 #[derive(Drop)]
+#[partial]
 pub struct Upload {
     pub name: String,
     pub payload: Payload,
@@ -29,6 +31,7 @@ pub struct Upload {
 }
 
 #[derive(Drop)]
+#[partial]
 pub struct Store {
     pub settings: Settings,
     pub db: Database,
@@ -41,6 +44,7 @@ pub struct Store {
     pub hook: Option<crate::process::Agent>,
 }
 
+#[partial]
 #[unconfined]
 fn database(dir: &str, reserve: bool) -> Fallible<(File, Database)> {
     fs::create_dir_all(dir)?;
@@ -73,6 +77,7 @@ fn database(dir: &str, reserve: bool) -> Fallible<(File, Database)> {
     Ok((file, db))
 }
 
+#[partial]
 #[unconfined]
 pub fn profile(state: &str, uid: u32, requested: &str) -> Fallible<()> {
     let mut buffer = [0u8; 1024];
@@ -89,19 +94,20 @@ pub fn profile(state: &str, uid: u32, requested: &str) -> Fallible<()> {
             if owner != ffi::getuid() {
                 if let Err(error) = chown(&path, Some(owner), None) {
                     let _ = fs::remove_dir(&path);
-                    eprintln!("无法修改用户配置目录 {path} 的所有者: {error}");
+                    diagnostic!("无法修改用户配置目录 {path} 的所有者: {error}");
                 }
             }
         }
         Err(error) if error.raw_os_error() == Some(17) => {}
         Err(error) if owner == ffi::getuid() && matches!(error.raw_os_error(), Some(13 | 30)) => {
-            eprintln!("服务账户无法创建自己的配置目录 {path}，仍可处理存储请求: {error}");
+            diagnostic!("服务账户无法创建自己的配置目录 {path}，仍可处理存储请求: {error}");
         }
         Err(error) => return Err(error.into()),
     }
     Ok(())
 }
 
+#[partial]
 pub fn group(name: &str) -> Fallible<(u32, Vec<u32>)> {
     let mut gid = 0;
     let mut uids = vec![0u32; 4096];
@@ -110,6 +116,7 @@ pub fn group(name: &str) -> Fallible<(u32, Vec<u32>)> {
     Ok((gid, uids))
 }
 
+#[partial]
 #[unconfined]
 fn initialize(settings: &Settings) -> Fallible<()> {
     let state = &settings.state;
@@ -144,22 +151,23 @@ fn initialize(settings: &Settings) -> Fallible<()> {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     pub fn open(settings: &Settings, peer: ffi::Peer, reserve: bool) -> Fallible<Store> {
         initialize(settings)?;
         let (schema_lock, db) = database(&settings.db, reserve)?;
         let roots = locks::Roots::new(&settings.state)?;
         if peer.local { profile(&settings.state, peer.uid, "")?; }
-        if settings.debug { eprintln!("已打开数据库 {}/db.sqlite，模式版本 7", settings.db); }
+        if settings.debug { diagnostic!("已打开数据库 {}/db.sqlite，模式版本 7", settings.db); }
         Ok(Store { settings: settings.clone(), db, roots, hashes: BTreeMap::new(), schema_lock, auth: None, query: None, fetch: None, hook: None })
     }
 
-    #[never_panics]
+    #[total]
     pub fn validate(&self, path: &str) -> Fallible<()> {
         paths::validate(&self.settings.store, path)
     }
 
-    #[never_panics]
+    #[total]
     pub fn direct(&self, path: &str) -> Fallible<()> {
         if paths::direct(&self.settings.store, path).is_none() {
             return Err(format!("path `{path}' is not in the store").into());
@@ -167,11 +175,13 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn stage(&mut self) -> Fallible<Stage> {
         Stage::new(&self.settings.store, &mut self.roots)
     }
 
+    #[partial]
     #[unconfined]
     fn register_all(&mut self, infos: &[Info]) -> Fallible<()> {
         let mut replaced = Vec::new();
@@ -198,6 +208,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn register(&mut self, infos: &[Info], changes: Vec<Publication>) -> Fallible<()> {
         if infos.len() != changes.len() { return Err("存储项与发布记录数量不符".into()); }
@@ -213,7 +224,7 @@ impl Store {
         if let Err(error) = result {
             let _ = self.db.exec("ROLLBACK");
             for info in infos { self.hashes.remove(&info.path); }
-            if self.settings.debug { eprintln!("回滚 {} 个存储项: {}", infos.len(), error.message); }
+            if self.settings.debug { diagnostic!("回滚 {} 个存储项: {}", infos.len(), error.message); }
             return Err(error);
         }
         drop(guard);
@@ -221,6 +232,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn install(&mut self, stage: Stage, info: Info, repair: bool) -> Fallible<String> {
         let path = info.path.clone();
@@ -231,12 +243,13 @@ impl Store {
         self.install_locked(stage, info, repair, lock)
     }
 
+    #[partial]
     #[unconfined]
     pub fn install_locked(&mut self, stage: Stage, info: Info, repair: bool, lock: locks::OutputLock) -> Fallible<String> {
         let path = info.path.clone();
         if !lock.holds(&path) { return Err("输出锁与登记路径不一致".into()); }
         if !repair && self.db.valid(&path)? { return Ok(path); }
-        if self.settings.debug { eprintln!("登记存储项 {path}，归档大小 {} 字节", info.size); }
+        if self.settings.debug { diagnostic!("登记存储项 {path}，归档大小 {} 字节", info.size); }
         if self.settings.deduplicate {
             crate::maintenance::Links::new().deduplicate(&self.settings.store, &stage.item, Some(&info.hash))?;
         }
@@ -245,6 +258,7 @@ impl Store {
         Ok(path)
     }
 
+    #[partial]
     #[unconfined]
     pub fn add(&mut self, upload: Upload) -> Fallible<String> {
         let Upload { name, payload, hashes, address } = upload;

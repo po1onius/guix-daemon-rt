@@ -22,6 +22,7 @@ fn permitted(local: bool, ignore: bool, action: u32) -> bool
 }
 
 impl Wire {
+    #[partial]
     #[unconfined]
     pub fn collection(&mut self) -> Fallible<Collection> {
         let action = self.int()?;
@@ -34,7 +35,7 @@ impl Wire {
     }
 }
 
-#[never_panics]
+#[total]
 fn item(store: &str, target: &[u8]) -> Option<String> {
     let rest = target.strip_prefix(store.as_bytes())?.strip_prefix(b"/")?;
     let base = rest.split(|&byte| byte == b'/').next()?;
@@ -43,7 +44,7 @@ fn item(store: &str, target: &[u8]) -> Option<String> {
     Some(format!("{store}/{name}"))
 }
 
-#[never_panics]
+#[total]
 fn normalize(path: &[u8]) -> Fallible<Vec<u8>> {
     if path.is_empty() || path.contains(&0) { return Err("根链接路径无效".into()); }
     let mut components = Vec::new();
@@ -63,6 +64,7 @@ fn normalize(path: &[u8]) -> Fallible<Vec<u8>> {
     Ok(full)
 }
 
+#[partial]
 #[unconfined]
 fn resolve(path: &[u8]) -> Fallible<Vec<u8>> {
     let link = fs::read_link(OsStr::from_bytes(path))?;
@@ -73,6 +75,7 @@ fn resolve(path: &[u8]) -> Fallible<Vec<u8>> {
     normalize(&files::child(dir, target))
 }
 
+#[partial]
 #[unconfined]
 fn temporary(state: &str, store: &str, roots: &mut HashSet<String>) -> Fallible<Vec<File>> {
     let mut guards = Vec::new();
@@ -121,6 +124,7 @@ struct Budget {
 }
 
 impl Budget {
+    #[partial]
     #[unconfined]
     fn retire(&mut self, store: &str, path: &str, trash: Option<&files::Stage>) -> Fallible<()> {
         if let Some(dir) = trash {
@@ -129,7 +133,7 @@ impl Budget {
                 let target = format!("{}/{base}", dir.dir);
                 match files::publish(path, &target) {
                     Ok(()) => return Ok(()),
-                    Err(error) => eprintln!("无法暂存待清理目录 {path}，改为就地删除: {}", error.message),
+                    Err(error) => diagnostic!("无法暂存待清理目录 {path}，改为就地删除: {}", error.message),
                 }
             }
         }
@@ -140,6 +144,7 @@ impl Budget {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     fn sweep(&mut self, store: &Store) -> Fallible<()> {
         if !self.swept {
@@ -147,11 +152,12 @@ impl Budget {
             self.freed = self.freed.saturating_add(reclaimed);
             self.shared = 0;
             self.swept = true;
-            if store.settings.debug { eprintln!("清理未使用的去重链接，释放 {reclaimed} 字节"); }
+            if store.settings.debug { diagnostic!("清理未使用的去重链接，释放 {reclaimed} 字节"); }
         }
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     fn reached(&mut self, store: &Store, limit: u64) -> Fallible<bool> {
         if needs_sweep(self.freed, self.shared, limit) {
@@ -162,6 +168,7 @@ impl Budget {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     pub fn indirect(&self, path: &[u8]) -> Fallible<()> {
         let full = normalize(path)?;
@@ -177,6 +184,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn permanent(&mut self) -> Fallible<BTreeMap<Vec<u8>, String>> {
         let state = &self.settings.state;
@@ -215,7 +223,7 @@ impl Store {
                     }
                 }
             } else if meta.is_file() {
-                if let Some(name) = path.split(|&b| b == b'/').last() {
+                if let Some(name) = path.rsplit(|&b| b == b'/').next() {
                     if let Ok(base) = std::str::from_utf8(name) {
                         let value = format!("{store}/{base}");
                         if self.db.valid(&value)? { roots.insert(path, value); }
@@ -226,6 +234,7 @@ impl Store {
         Ok(roots)
     }
 
+    #[partial]
     #[unconfined]
     fn busy(&self, roots: &mut HashSet<String>) -> Fallible<()> {
         let mut agent = Agent::new(&self.settings, &["gc", "--list-busy"])?;
@@ -237,6 +246,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     fn mark(&mut self, roots: &HashSet<String>) -> Fallible<()> {
         self.db.exec("CREATE TEMP TABLE IF NOT EXISTS Seeds(id INTEGER PRIMARY KEY); CREATE TEMP TABLE IF NOT EXISTS Alive(id INTEGER PRIMARY KEY); DELETE FROM Seeds; DELETE FROM Alive;")?;
         for path in roots {
@@ -252,6 +262,7 @@ impl Store {
             INSERT INTO Alive SELECT id FROM live", &[keep_drvs, keep_outputs])
     }
 
+    #[partial]
     fn deletions(&mut self, paths: Vec<String>) -> Fallible<Vec<String>> {
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
@@ -274,12 +285,14 @@ impl Store {
         Ok(sorted)
     }
 
+    #[partial]
     pub fn invalidate(&mut self, path: &str) -> Fallible<()> {
         self.db.run("DELETE FROM ValidPaths WHERE path=?", &[path])?;
         self.hashes.remove(path);
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     fn unused_links(&self) -> Fallible<u64> {
         let mut freed = 0u64;
@@ -294,6 +307,7 @@ impl Store {
         Ok(freed)
     }
 
+    #[partial]
     #[unconfined]
     pub fn collect(&mut self, wire: &mut Wire, request: Collection) -> Fallible<(Vec<String>, u64)> {
         if !permitted(wire.peer.local, request.ignore_liveness, request.action) {
@@ -308,7 +322,7 @@ impl Store {
         let guards = temporary(&self.settings.state, &self.settings.store, &mut roots)?;
         let last_id = self.db.last_path_id()?.to_string();
         self.mark(&roots)?;
-        if self.settings.debug { eprintln!("垃圾回收完成可达性标记，根路径数 {}，编号上界 {last_id}，操作 {}", roots.len(), request.action); }
+        if self.settings.debug { diagnostic!("垃圾回收完成可达性标记，根路径数 {}，编号上界 {last_id}，操作 {}", roots.len(), request.action); }
         if request.action == 0 {
             return Ok((self.db.strings("SELECT path FROM ValidPaths JOIN Alive USING(id) WHERE id<=? ORDER BY path", &[&last_id])?, 0));
         }
@@ -324,7 +338,7 @@ impl Store {
                     Some(dir)
                 }
                 Err(error) => {
-                    eprintln!("无法创建回收目录，改为就地删除: {}", error.message);
+                    diagnostic!("无法创建回收目录，改为就地删除: {}", error.message);
                     None
                 }
             }
@@ -362,12 +376,12 @@ impl Store {
                 if request.action == 2 && budget.reached(self, request.limit)? { break; }
             }
             if request.action == 3 { break; }
-            if self.settings.debug { eprintln!("垃圾回收已移除 {} 个路径，已释放 {} 字节", deleted.len(), budget.freed); }
+            if self.settings.debug { diagnostic!("垃圾回收已移除 {} 个路径，已释放 {} 字节", deleted.len(), budget.freed); }
         }
         drop(guards);
         drop(guard);
         if let Some(dir) = trash {
-            if self.settings.debug { eprintln!("已释放 GC 锁，清理暂存目录 {}", dir.dir); }
+            if self.settings.debug { diagnostic!("已释放 GC 锁，清理暂存目录 {}", dir.dir); }
             for entry in fs::read_dir(&dir.dir)? {
                 let path = entry?.path();
                 budget.retire(&self.settings.store, path.to_str().ok_or("回收目录项编码无效")?, None)?;
@@ -376,7 +390,7 @@ impl Store {
         budget.sweep(self)?;
         deleted.sort_unstable();
         let freed = budget.freed;
-        if self.settings.debug { eprintln!("垃圾回收删除 {} 个路径，释放 {freed} 字节", deleted.len()); }
+        if self.settings.debug { diagnostic!("垃圾回收删除 {} 个路径，释放 {freed} 字节", deleted.len()); }
         Ok((deleted, freed))
     }
 }

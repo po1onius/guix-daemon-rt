@@ -2,3 +2,25 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_ordering
+from Rattle.core.specs.Traits.Cmp use Ordering
+from Rattle.std.specs.Collections.BTree use altered, lookup
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev removed_count : {V : Type 0} → Option V → ℕ
+removed_count none = 0
+removed_count (some _) = 1
+
+pub size_after_remove : {K V : Type 0} (query : K → Ordering) (entries : List (K × V))
+    → length (altered query none none entries) + removed_count (lookup query entries) ≡ length entries
+size_after_remove _ [] = grind only
+size_after_remove query (first ∷ rest) =
+    by_ordering (query first.0) (λ e. grind only e) (λ e. grind only e)
+        λ e. grind only (e, size_after_remove query rest)
+
+pub ruleset plan-impl-Plan-next-default_tactic = (default_tactic, size_after_remove)
+pub ruleset db-check_outputs-default_tactic = (default_tactic, size_after_remove)

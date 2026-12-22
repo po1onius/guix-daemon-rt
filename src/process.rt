@@ -10,6 +10,7 @@ pub struct Child {
 }
 
 impl Child {
+    #[partial]
     pub fn finished(&mut self) -> Fallible<bool> {
         if self.ended || self.pid <= 1 { return Err("构建进程标识无效".into()); }
         if !self.observed && checked(ffi::guix_exited(self.pid), "检查构建进程")? != 0 {
@@ -19,6 +20,7 @@ impl Child {
         Ok(self.observed)
     }
 
+    #[partial]
     pub fn wait(&mut self, block: bool) -> Fallible<Option<i32>> {
         if self.ended { return Err("子进程已回收".into()); }
         let mut status = 0;
@@ -29,10 +31,12 @@ impl Child {
         Ok(Some(status))
     }
 
+    #[partial]
     pub fn detach(mut self) {
         self.ended = true;
     }
 
+    #[partial]
     pub fn terminate(&mut self) {
         if !self.ended && self.pid > 1 {
             if ffi::kill(self.pid.saturating_neg(), 9) < 0 { ffi::kill(self.pid, 9); }
@@ -42,9 +46,11 @@ impl Child {
 }
 
 impl Drop for Child {
+    #[partial]
     fn drop(&mut self) { self.terminate(); }
 }
 
+#[partial]
 #[unconfined]
 pub fn fork() -> Fallible<Option<Child>> {
     let parent = ffi::getpid();
@@ -59,12 +65,14 @@ pub fn fork() -> Fallible<Option<Child>> {
     Ok(Some(Child { pid, observed: false, ended: false }))
 }
 
+#[partial]
 #[unconfined]
 pub fn finish(result: Fallible<()>) -> ! {
-    if let Err(error) = result { eprintln!("启动进程失败: {}", error.message); }
+    if let Err(error) = result { diagnostic!("启动进程失败: {}", error.message); }
     ffi::_exit(127)
 }
 
+#[partial]
 #[unconfined]
 pub fn find(command: &str) -> Fallible<Option<String>> {
     if command.starts_with('/') {
@@ -78,6 +86,7 @@ pub fn find(command: &str) -> Fallible<Option<String>> {
     Ok(None)
 }
 
+#[total]
 pub fn environment() -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     for (key, value) in std::env::vars_os() {
@@ -91,7 +100,7 @@ pub fn environment() -> BTreeMap<String, String> {
     vars
 }
 
-#[never_panics]
+#[total]
 fn append(out: &mut Vec<u8>, text: &str) -> Fallible<()> {
     if text.contains('\0') { return Err("参数包含空字节".into()); }
     out.extend_from_slice(text.as_bytes());
@@ -99,6 +108,7 @@ fn append(out: &mut Vec<u8>, text: &str) -> Fallible<()> {
     Ok(())
 }
 
+#[partial]
 #[unconfined]
 pub fn exec(path: &str, args: &[String], env: &BTreeMap<String, String>) -> Fallible<()> {
     let mut arguments = Vec::new();
@@ -116,6 +126,7 @@ pub fn exec(path: &str, args: &[String], env: &BTreeMap<String, String>) -> Fall
     Ok(())
 }
 
+#[partial]
 pub fn redirect(input: i32, output: i32, error: i32, extra: Option<i32>) -> Fallible<()> {
     checked(ffi::guix_cloexec(3), "关闭继承描述符")?;
     checked(ffi::guix_dup(input, 0), "连接标准输入")?;
@@ -126,6 +137,7 @@ pub fn redirect(input: i32, output: i32, error: i32, extra: Option<i32>) -> Fall
 }
 
 #[derive(Drop)]
+#[partial]
 pub struct Agent {
     pub child: Child,
     pub send: PipeWriter,
@@ -136,6 +148,7 @@ pub struct Agent {
 }
 
 impl Agent {
+    #[partial]
     #[unconfined]
     pub fn new(settings: &Settings, args: &[&str]) -> Fallible<Agent> {
         let mut argv = vec![settings.guix.clone()];
@@ -150,7 +163,7 @@ impl Agent {
         let (read, output) = pipe()?;
         let (logs, extra) = pipe()?;
         let command = args.first().copied().unwrap_or("");
-        if settings.debug { eprintln!("正在启动 Guix 辅助进程 {command}"); }
+        if settings.debug { diagnostic!("正在启动 Guix 辅助进程 {command}"); }
         let Some(child) = fork()? else {
             let err = if command == "authenticate" || command == "gc" { 2 } else { output.as_raw_fd() };
             let result = redirect(input.as_raw_fd(), output.as_raw_fd(), err, Some(extra.as_raw_fd()));
@@ -161,6 +174,7 @@ impl Agent {
         Ok(Agent { child, send, receive: BufReader::new(reply), other, closed: false, line: Vec::new() })
     }
 
+    #[partial]
     #[unconfined]
     pub fn write(&mut self, bytes: &[u8]) -> Fallible<()> {
         self.send.write_all(bytes)?;
@@ -179,6 +193,7 @@ impl Agent {
             (!self.closed && self.other.as_raw_fd() == fd)
     }
 
+    #[partial]
     #[unconfined]
     pub fn progress(&mut self, wire: &mut Wire, fd: i32) -> Fallible<Option<String>> {
         if fd == self.other.as_raw_fd() {
@@ -200,6 +215,7 @@ impl Agent {
         Ok(Some(String::from_utf8(text).map_err(|_| "辅助进程回复编码无效")?))
     }
 
+    #[partial]
     #[unconfined]
     pub fn line(&mut self, wire: &mut Wire) -> Fallible<String> {
         loop {
@@ -213,13 +229,14 @@ impl Agent {
     }
 }
 
+#[partial]
 #[unconfined]
 pub fn discover(settings: &Settings) -> Fallible<()> {
     let Some(child) = fork()? else {
         let args = ["guix".to_string(), "discover".to_string()];
         finish(exec(&settings.guix, &args, &environment()));
     };
-    if settings.debug { eprintln!("启动本地替代源发现进程 {}", child.pid); }
+    if settings.debug { diagnostic!("启动本地替代源发现进程 {}", child.pid); }
     child.detach();
     Ok(())
 }

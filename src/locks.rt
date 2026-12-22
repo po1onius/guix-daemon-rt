@@ -8,6 +8,7 @@ pub const SHARED: i16 = 0;
 pub const EXCLUSIVE: i16 = 1;
 pub const RELEASE: i16 = 2;
 
+#[partial]
 #[unconfined]
 pub fn open(path: &str, create: bool) -> Fallible<File> {
     let file = OpenOptions::new().read(true).write(true).create(create)
@@ -16,11 +17,13 @@ pub fn open(path: &str, create: bool) -> Fallible<File> {
     Ok(file)
 }
 
+#[partial]
 pub fn lock(file: &File, kind: i16) -> Fallible<()> {
     checked(ffi::guix_lock(file.as_raw_fd(), kind, true), "锁定文件")?;
     Ok(())
 }
 
+#[partial]
 pub fn attempt(file: &File, kind: i16) -> Fallible<bool> {
     let rc = ffi::guix_lock(file.as_raw_fd(), kind, false);
     if rc == -11 || rc == -13 { return Ok(false); }
@@ -28,6 +31,7 @@ pub fn attempt(file: &File, kind: i16) -> Fallible<bool> {
     Ok(true)
 }
 
+#[partial]
 #[unconfined]
 pub fn acquire(path: &str, kind: i16) -> Fallible<File> {
     let file = open(path, true)?;
@@ -35,6 +39,7 @@ pub fn acquire(path: &str, kind: i16) -> Fallible<File> {
     Ok(file)
 }
 
+#[partial]
 #[unconfined]
 pub fn gc(state: &str, kind: i16) -> Fallible<File> {
     acquire(&format!("{state}/gc.lock"), kind)
@@ -46,13 +51,14 @@ pub struct OutputLock {
 }
 
 impl OutputLock {
-    #[never_panics]
+    #[total]
     pub fn holds(&self, path: &str) -> bool {
         self.path.strip_suffix(".lock") == Some(path)
     }
 }
 
 impl Drop for OutputLock {
+    #[partial]
     #[unconfined]
     fn drop(&mut self) {
         if fs::remove_file(&self.path).is_ok() {
@@ -61,6 +67,7 @@ impl Drop for OutputLock {
     }
 }
 
+#[partial]
 #[unconfined]
 pub fn output(path: &str) -> Fallible<OutputLock> {
     let path = format!("{path}.lock");
@@ -79,6 +86,7 @@ pub struct Roots {
 }
 
 impl Roots {
+    #[partial]
     #[unconfined]
     pub fn new(state: &str) -> Fallible<Roots> {
         let _guard = gc(state, SHARED)?;
@@ -88,6 +96,7 @@ impl Roots {
         Ok(Roots { file, path, seen: std::collections::HashSet::new() })
     }
 
+    #[partial]
     #[unconfined]
     pub fn add(&mut self, path: &str) -> Fallible<()> {
         if self.seen.contains(path) { return Ok(()); }
@@ -101,12 +110,14 @@ impl Roots {
 }
 
 impl Drop for Roots {
+    #[partial]
     #[unconfined]
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
+#[partial]
 #[unconfined]
 pub fn try_output(path: &str) -> Fallible<Option<OutputLock>> {
     let path = format!("{path}.lock");

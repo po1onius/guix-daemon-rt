@@ -5,6 +5,7 @@ use std::os::unix::fs::{lchown, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::collections::HashSet;
 use crate::{checked, ffi, locks, paths, Fallible};
 
+#[partial]
 pub fn volume(path: &str) -> Fallible<(bool, u64)> {
     let mut available = 0u64;
     let mut unit = 0u64;
@@ -12,7 +13,7 @@ pub fn volume(path: &str) -> Fallible<(bool, u64)> {
     Ok((readonly != 0, available.saturating_mul(unit)))
 }
 
-#[never_panics]
+#[total]
 pub fn child(parent: &[u8], name: &[u8]) -> Vec<u8> {
     let mut path = parent.to_vec();
     path.push(b'/');
@@ -20,6 +21,7 @@ pub fn child(parent: &[u8], name: &[u8]) -> Vec<u8> {
     path
 }
 
+#[partial]
 #[unconfined]
 pub fn names(path: &[u8]) -> Fallible<Vec<Vec<u8>>> {
     let mut names = Vec::new();
@@ -30,12 +32,14 @@ pub fn names(path: &[u8]) -> Fallible<Vec<Vec<u8>>> {
     Ok(names)
 }
 
+#[partial]
 #[unconfined]
 pub fn mode(path: &[u8], mode: u32) -> Fallible<()> {
     fs::set_permissions(OsStr::from_bytes(path), Permissions::from_mode(mode))?;
     Ok(())
 }
 
+#[partial]
 #[unconfined]
 pub fn normalize(path: &[u8], executable: bool, link: bool) -> Fallible<()> {
     if !link { mode(path, if executable { 0o555 } else { 0o444 })?; }
@@ -43,6 +47,7 @@ pub fn normalize(path: &[u8], executable: bool, link: bool) -> Fallible<()> {
     Ok(())
 }
 
+#[partial]
 #[unconfined]
 pub fn canonicalize(root: &str, uid: Option<u32>, seen: &mut HashSet<(u64, u64)>) -> Fallible<()> {
     let mut work = vec![root.as_bytes().to_vec()];
@@ -73,6 +78,7 @@ pub struct Removed {
     pub shared: u64,
 }
 
+#[partial]
 #[unconfined]
 pub fn remove(root: &str) -> Fallible<Removed> {
     let mut size = Removed { freed: 0, shared: 0 };
@@ -111,6 +117,7 @@ pub struct Stage {
 }
 
 impl Stage {
+    #[partial]
     #[unconfined]
     pub fn new(store: &str, roots: &mut locks::Roots) -> Fallible<Stage> {
         let mut entropy = [0u8; 16];
@@ -125,19 +132,22 @@ impl Stage {
 }
 
 impl Drop for Stage {
+    #[partial]
     #[unconfined]
     fn drop(&mut self) {
         if let Err(error) = remove(&self.dir) {
-            eprintln!("清理暂存目录 {} 失败: {}", self.dir, error.message);
+            diagnostic!("清理暂存目录 {} 失败: {}", self.dir, error.message);
         }
     }
 }
 
+#[partial]
 #[unconfined]
 pub fn create(path: &[u8]) -> Fallible<File> {
     Ok(OpenOptions::new().create_new(true).write(true).mode(0o600).open(OsStr::from_bytes(path))?)
 }
 
+#[partial]
 #[unconfined]
 pub fn write(path: &str, data: &[u8]) -> Fallible<()> {
     let mut file = create(path.as_bytes())?;
@@ -146,6 +156,7 @@ pub fn write(path: &str, data: &[u8]) -> Fallible<()> {
     normalize(path.as_bytes(), false, false)
 }
 
+#[partial]
 #[unconfined]
 pub fn digest(path: &str, algorithm: &str) -> Fallible<Vec<u8>> {
     let mut file = File::open(path)?;
@@ -158,7 +169,7 @@ pub fn digest(path: &str, algorithm: &str) -> Fallible<Vec<u8>> {
     }
 }
 
-#[never_panics]
+#[total]
 fn substitute(bytes: &mut [u8], rewrites: &[(String, String)]) -> Fallible<()> {
     for (original, temporary) in rewrites {
         if original.len() != 32 || temporary.len() != 32 { return Err("重写摘要长度不匹配".into()); }
@@ -175,6 +186,7 @@ fn substitute(bytes: &mut [u8], rewrites: &[(String, String)]) -> Fallible<()> {
     Ok(())
 }
 
+#[partial]
 #[unconfined]
 fn copy_rewritten(source: &OsStr, target: &[u8], rewrites: &[(String, String)]) -> Fallible<()> {
     let mut input = File::open(source)?;
@@ -199,6 +211,7 @@ fn copy_rewritten(source: &OsStr, target: &[u8], rewrites: &[(String, String)]) 
     }
 }
 
+#[partial]
 #[unconfined]
 pub fn fresh_copy(source: &str, target: &str, rewrites: &[(String, String)]) -> Fallible<()> {
     use std::os::unix::fs::symlink;
@@ -230,6 +243,7 @@ pub fn fresh_copy(source: &str, target: &str, rewrites: &[(String, String)]) -> 
     Ok(())
 }
 
+#[partial]
 #[unconfined]
 pub fn hand_over(root: &str, scratch: &str, owner: u32, peer: ffi::Peer) -> Fallible<()> {
     if !peer.local || peer.uid == 0 || peer.uid == u32::MAX { return Err("保留目录的接收账户无效".into()); }
@@ -246,7 +260,7 @@ pub fn hand_over(root: &str, scratch: &str, owner: u32, peer: ffi::Peer) -> Fall
         }
         if !meta.is_dir() && meta.nlink() > 1 {
             if !meta.is_file() || meta.uid() != owner {
-                eprintln!("跳过无法单独移交的硬链接，设备 {}，节点 {}", meta.dev(), meta.ino());
+                diagnostic!("跳过无法单独移交的硬链接，设备 {}，节点 {}", meta.dev(), meta.ino());
                 continue;
             }
             copy_rewritten(file, scratch.as_bytes(), &[])?;
@@ -268,6 +282,7 @@ struct Writable<'a> {
 }
 
 impl<'a> Writable<'a> {
+    #[partial]
     #[unconfined]
     fn new(path: &'a str, meta: &fs::Metadata) -> Fallible<Writable<'a>> {
         let mut original = None;
@@ -279,6 +294,7 @@ impl<'a> Writable<'a> {
         Ok(Writable { path, original })
     }
 
+    #[partial]
     #[unconfined]
     fn restore(&mut self) -> Fallible<()> {
         if let Some(before) = self.original {
@@ -290,10 +306,11 @@ impl<'a> Writable<'a> {
 }
 
 impl Drop for Writable<'_> {
+    #[partial]
     #[unconfined]
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
-            eprintln!("恢复目录权限失败 {}: {}", self.path, error.message);
+            diagnostic!("恢复目录权限失败 {}: {}", self.path, error.message);
         }
     }
 }
@@ -305,6 +322,7 @@ pub struct Publication {
 }
 
 impl Publication {
+    #[partial]
     #[unconfined]
     pub fn begin(from: &str, to: &str) -> Fallible<Publication> {
         if from == to {
@@ -330,18 +348,20 @@ impl Publication {
         Ok(change)
     }
 
+    #[partial]
     #[unconfined]
     pub fn commit(mut self) {
         self.committed = true;
         if let Some(old) = &self.previous {
             if let Err(error) = remove(old) {
-                eprintln!("清理已替换存储项失败 {old}: {}", error.message);
+                diagnostic!("清理已替换存储项失败 {old}: {}", error.message);
             }
         }
     }
 }
 
 impl Drop for Publication {
+    #[partial]
     #[unconfined]
     fn drop(&mut self) {
         if self.committed { return; }
@@ -350,11 +370,12 @@ impl Drop for Publication {
             None => remove(&self.path).map(|_| ()),
         };
         if let Err(error) = result {
-            eprintln!("回滚存储项失败 {}: {}", self.path, error.message);
+            diagnostic!("回滚存储项失败 {}: {}", self.path, error.message);
         }
     }
 }
 
+#[partial]
 #[unconfined]
 fn restore_previous(old: &str, current: &str) -> Fallible<()> {
     let mut before = Writable::new(old, &fs::symlink_metadata(old)?)?;
@@ -368,6 +389,7 @@ fn restore_previous(old: &str, current: &str) -> Fallible<()> {
     Ok(())
 }
 
+#[partial]
 #[unconfined]
 pub fn publish(from: &str, to: &str) -> Fallible<()> {
     Publication::begin(from, to)?.commit();

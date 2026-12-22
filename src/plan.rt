@@ -22,12 +22,12 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    #[never_panics]
+    #[total]
     pub fn new() -> Schedule {
         Schedule { waiting: BTreeMap::new(), users: BTreeMap::new(), ready: VecDeque::new(), failed: HashSet::new() }
     }
 
-    #[never_panics]
+    #[total]
     pub fn add(&mut self, name: &str, dependencies: Vec<String>) {
         if dependencies.is_empty() {
             self.ready.push_back(name.to_string());
@@ -39,7 +39,7 @@ impl Schedule {
         }
     }
 
-    #[never_panics]
+    #[total]
     pub fn finish(&mut self, name: &str, success: bool) {
         let Some(users) = self.users.remove(name) else { return };
         for user in users {
@@ -60,12 +60,12 @@ pub struct Plan {
 }
 
 impl Plan {
-    #[never_panics]
+    #[total]
     fn new() -> Plan {
         Plan { goals: BTreeMap::new(), queue: Schedule::new(), error: None }
     }
 
-    #[never_panics]
+    #[total]
     fn order(&mut self) {
         for (name, goal) in &self.goals {
             let mut dependencies = Vec::new();
@@ -77,6 +77,7 @@ impl Plan {
         }
     }
 
+    #[partial]
     #[unconfined]
     pub fn reject(&mut self, wire: &mut Wire, name: &str, reason: Failure, keep_going: bool) -> Fallible<()> {
         let message = format!("build of `{name}' failed: {}", reason.message);
@@ -91,10 +92,10 @@ impl Plan {
         Ok(())
     }
 
-    #[never_panics]
+    #[total]
     pub fn pending(&self) -> bool { !self.goals.is_empty() }
 
-    #[never_panics]
+    #[total]
     pub fn next(&mut self) -> Option<Goal> {
         while let Some(name) = self.queue.ready.pop_front() {
             let goal = self.goals.remove(&name)?;
@@ -104,7 +105,7 @@ impl Plan {
         None
     }
 
-    #[never_panics]
+    #[total]
     pub fn retry(&mut self, goal: Goal) {
         self.queue.ready.push_back(goal.file.clone());
         self.goals.insert(goal.file.clone(), goal);
@@ -118,7 +119,7 @@ pub fn allowed(mode: u32, trusted: bool) -> bool
     mode <= 2 && (mode != 1 || trusted)
 }
 
-#[never_panics]
+#[total]
 fn selection(store: &str, value: &str) -> Fallible<(String, Vec<String>)> {
     let mut names = Vec::new();
     let path = match value.strip_prefix(store).and_then(|suffix| suffix.split_once('!')) {
@@ -137,6 +138,7 @@ fn selection(store: &str, value: &str) -> Fallible<(String, Vec<String>)> {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     pub fn sound(&mut self, path: &str, repair: bool) -> Fallible<bool> {
         if !self.db.valid(path)? { return Ok(false); }
@@ -148,6 +150,7 @@ impl Store {
         }
     }
 
+    #[partial]
     pub fn producer(&mut self, path: &str) -> Fallible<Option<String>> {
         let mut candidates = self.db.derivers(path)?;
         if candidates.is_empty() { return Ok(None); }
@@ -156,6 +159,7 @@ impl Store {
         Ok(candidates.pop())
     }
 
+    #[partial]
     #[unconfined]
     fn check_closure(&mut self, wire: &mut Wire, outputs: Vec<String>, seen: &mut HashSet<String>) -> Fallible<Vec<String>> {
         let mut work = Vec::new();
@@ -180,6 +184,7 @@ impl Store {
         Ok(rebuild.into_iter().collect())
     }
 
+    #[partial]
     #[unconfined]
     pub fn plan(&mut self, wire: &mut Wire, targets: Vec<String>, mode: u32) -> Fallible<Plan> {
         if !allowed(mode, wire.peer.trusted()) {
@@ -203,6 +208,7 @@ impl Store {
         Ok(plan)
     }
 
+    #[partial]
     #[unconfined]
     fn prepare_goal(&mut self, wire: &mut Wire, plan: &mut Plan, pending: &mut Vec<(String, Vec<String>, u32)>,
                     checked: &mut HashSet<String>, path: &str, wanted: &[String], operation: u32) -> Fallible<()> {
@@ -267,6 +273,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     pub fn closure(&mut self, roots: Vec<String>) -> Fallible<BTreeSet<String>> {
         let mut seen = BTreeSet::new();
         let mut stack = roots;
@@ -279,6 +286,7 @@ impl Store {
         Ok(seen)
     }
 
+    #[partial]
     #[unconfined]
     pub fn inputs(&mut self, drv: &Derivation) -> Fallible<Vec<String>> {
         let mut roots = drv.sources.clone();
@@ -291,6 +299,7 @@ impl Store {
         Ok(closure.into_iter().collect())
     }
 
+    #[partial]
     #[unconfined]
     pub fn export_graphs(&mut self, drv: &Derivation, work: &str) -> Fallible<()> {
         let Some(graphs) = drv.env.get("exportReferencesGraph") else { return Ok(()) };

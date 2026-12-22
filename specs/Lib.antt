@@ -1,5 +1,6 @@
 from RattleGenerated.Prelude use Bool, List, [], eqb, false, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
 from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_ascii_digit, is_within
+pub from Rattle.std.specs.System.Io.Streams use AtMost
 
 abbrev pub store_byte : ℕ → Bool
 store_byte b = is_ascii_alphanumeric b || eqb b 43 || eqb b 45 || eqb b 46 || eqb b 95 || eqb b 63 || eqb b 61

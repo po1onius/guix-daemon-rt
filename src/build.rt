@@ -22,17 +22,19 @@ struct Workspace {
 }
 
 impl Drop for Workspace {
+    #[partial]
     #[unconfined]
     fn drop(&mut self) {
         if !self.keep {
             if let Err(error) = files::remove(&self.dir) {
-                eprintln!("清理构建目录 {} 失败: {}", self.dir, error.message);
+                diagnostic!("清理构建目录 {} 失败: {}", self.dir, error.message);
             }
         }
     }
 }
 
 impl Workspace {
+    #[partial]
     #[unconfined]
     fn new(store: &mut Store, goal: &Goal, user: Option<&Account>) -> Fallible<Workspace> {
         let sandbox = store.settings.sandbox && !goal.drv.builder.starts_with("builtin:");
@@ -68,6 +70,7 @@ impl Workspace {
         Ok(workspace)
     }
 
+    #[partial]
     #[unconfined]
     fn preserve(&mut self, user: Option<&Account>, peer: ffi::Peer) -> Fallible<()> {
         self.keep = true;
@@ -80,7 +83,7 @@ impl Workspace {
         Ok(())
     }
 
-    #[never_panics]
+    #[total]
     fn root(&self) -> &str {
         match &self.stage {
             None => "",
@@ -97,23 +100,26 @@ struct Destination {
 }
 
 impl Drop for Destination {
+    #[partial]
     #[unconfined]
     fn drop(&mut self) {
         if self.cleanup {
             if let Err(error) = files::remove(&self.actual) {
-                eprintln!("清理未登记的构建输出 {} 失败: {}", self.actual, error.message);
+                diagnostic!("清理未登记的构建输出 {} 失败: {}", self.actual, error.message);
             }
         }
     }
 }
 
 #[derive(Drop)]
+#[partial]
 struct Layout {
     outputs: Vec<Destination>,
     redirects: Vec<(String, String)>,
 }
 
 impl Layout {
+    #[partial]
     #[unconfined]
     fn new(store: &mut Store, goal: &Goal, workspace: &Workspace) -> Fallible<Layout> {
         let mut outputs = Vec::new();
@@ -144,7 +150,7 @@ impl Layout {
         Ok(Layout { outputs, redirects })
     }
 
-    #[never_panics]
+    #[total]
     fn redirect(&self, text: &str) -> String {
         let mut value = text.to_string();
         for (old, new) in &self.redirects {
@@ -175,6 +181,7 @@ impl Goal {
         env
     }
 
+    #[partial]
     #[unconfined]
     fn exec(&self, settings: &Settings, workspace: &Workspace, user: Option<&Account>,
             inputs: &[String], layout: &Layout, output: i32, network: Option<Network>) -> Fallible<()> {
@@ -205,7 +212,7 @@ impl Goal {
             return Err(format!("derivation builder `{program}' is outside the store").into());
         }
         if self.drv.system.split_once('-').map(|(_, os)| os) != settings.system.split_once('-').map(|(_, os)| os) {
-            if settings.trace { eprintln!("@ unsupported-platform {} {}", self.file, self.drv.system); }
+            if settings.trace { diagnostic!("@ unsupported-platform {} {}", self.file, self.drv.system); }
             return Err(format!("a `{}' is required to build `{}', but I am a `{}'", self.drv.system, self.file, settings.system).into());
         }
         let mut argv = Vec::new();
@@ -217,6 +224,7 @@ impl Goal {
 }
 
 #[derive(Drop)]
+#[partial]
 enum Location {
     Local(Workspace),
     Remote(Option<BufReader<PipeReader>>),
@@ -237,6 +245,7 @@ fn cacheable(status: u32, rejected: bool, fixed: bool) -> bool
 }
 
 #[derive(Drop)]
+#[partial]
 struct Running {
     child: Child,
     output: PipeReader,
@@ -249,6 +258,7 @@ struct Running {
 }
 
 #[derive(Drop)]
+#[partial]
 struct Job {
     goal: Goal,
     inputs: Vec<String>,
@@ -260,6 +270,7 @@ struct Job {
 }
 
 impl Running {
+    #[partial]
     #[unconfined]
     fn launch(store: &mut Store, wire: &mut Wire, goal: &Goal, user: Option<&Account>, inputs: &[String]) -> Fallible<Running> {
         let workspace = Workspace::new(store, goal, user)?;
@@ -268,7 +279,7 @@ impl Running {
         let needs_network = workspace.stage.is_some() && goal.drv.fixed().is_some();
         let channels = Network::new(needs_network)?;
         if needs_network && channels.is_none() {
-            eprintln!("未找到 slirp4netns 或 /dev/net/tun，固定输出构建 {} 将隔离网络", goal.file);
+            diagnostic!("未找到 slirp4netns 或 /dev/net/tun，固定输出构建 {} 将隔离网络", goal.file);
         }
         let (output, pipe_out) = pipe()?;
         let Some(child) = process::fork()? else {
@@ -280,7 +291,7 @@ impl Running {
             None => None,
         };
         if store.settings.debug {
-            eprintln!("开始构建 {}，进程 {}，输入 {} 个", goal.file, child.pid, inputs.len());
+            diagnostic!("开始构建 {}，进程 {}，输入 {} 个", goal.file, child.pid, inputs.len());
         }
         if store.settings.trace {
             wire.log(format!("@ build-started {} - {} {} {}\n", goal.file, goal.drv.system, log.path, child.pid).as_bytes())?;
@@ -291,6 +302,7 @@ impl Running {
         })
     }
 
+    #[partial]
     #[unconfined]
     fn progress(&mut self, ready: i32, settings: &Settings, wire: &mut Wire) -> Fallible<bool> {
         self.log.watch.check_time(settings)?;
@@ -346,6 +358,7 @@ impl Running {
 }
 
 impl Goal {
+    #[partial]
     fn references(&self, store: &mut Store, infos: &[Info]) -> Fallible<()> {
         for (key, allow, recursive) in [
             ("allowedReferences", true, false), ("disallowedReferences", false, false),
@@ -382,6 +395,7 @@ impl Goal {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     fn check_hash(&self, wire: &mut Wire, trace: bool, hashes: &nar::Hashes) -> Fallible<()> {
         let Some(out) = self.drv.fixed() else { return Ok(()) };
@@ -399,6 +413,7 @@ impl Goal {
 }
 
 impl Job {
+    #[partial]
     #[unconfined]
     fn inspect(&mut self, store: &mut Store, wire: &mut Wire) -> Fallible<Vec<Info>> {
         let mut seen = HashSet::new();
@@ -468,6 +483,7 @@ impl Job {
         Ok(infos)
     }
 
+    #[partial]
     #[unconfined]
     fn done(&mut self, store: &mut Store, wire: &mut Wire) -> Fallible<bool> {
         if matches!(&self.run.location, Location::Remote(_)) {
@@ -518,10 +534,11 @@ impl Job {
         }
         if self.goal.mode != 2 { store.register(&infos, changes)?; }
         if store.settings.trace { wire.log(format!("@ build-succeeded {} -\n", self.goal.file).as_bytes())?; }
-        if store.settings.debug { eprintln!("构建完成 {}，轮次 {}", self.goal.file, self.round); }
+        if store.settings.debug { diagnostic!("构建完成 {}，轮次 {}", self.goal.file, self.round); }
         Ok(true)
     }
 
+    #[partial]
     #[unconfined]
     fn failure(&mut self, store: &mut Store, wire: &mut Wire, error: &Failure) -> Fallible<()> {
         self.run.child.terminate();
@@ -555,6 +572,7 @@ impl Job {
 }
 
 #[derive(Drop)]
+#[partial]
 enum Start {
     Wait(Goal),
     Running(Job),
@@ -562,6 +580,7 @@ enum Start {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     fn start(&mut self, wire: &mut Wire, mut goal: Goal, running: &[Job], local_count: usize) -> Fallible<Start> {
         let available = local_count < self.settings.jobs as usize;
@@ -573,13 +592,14 @@ impl Store {
         let offer = !local && !goal.declined && self.settings.offload;
         if !available && local_count != 0 && !offer { return Ok(Start::Wait(goal)); }
         if let Some(start) = &goal.postponed {
-            if start.elapsed().as_secs() < self.settings.poll_seconds { return Ok(Start::Wait(goal)); }
+            let elapsed = std::time::Instant::try_now()?.duration_since(*start);
+            if elapsed.as_secs() < self.settings.poll_seconds { return Ok(Start::Wait(goal)); }
         }
         goal.postponed = None;
         if !goal.deferred.is_empty() {
             if !running.is_empty() { return Ok(Start::Wait(goal)); }
             for output in std::mem::take(&mut goal.deferred) {
-                if self.settings.debug { eprintln!("依赖已就绪，重新尝试下载替代项 {output}"); }
+                if self.settings.debug { diagnostic!("依赖已就绪，重新尝试下载替代项 {output}"); }
                 if let Err(error) = self.substitute(wire, &output, goal.mode == 1) {
                     if !self.settings.fallback { return Err(error); }
                 }
@@ -612,7 +632,7 @@ impl Store {
             match self.offer(wire, &goal, &inputs, available)? {
                 Offer::Declined => goal.declined = true,
                 Offer::Postponed => {
-                    goal.postponed = Some(std::time::Instant::now());
+                    goal.postponed = Some(std::time::Instant::try_now()?);
                     return Ok(Start::Wait(goal));
                 }
                 Offer::Accepted(run) => {
@@ -631,6 +651,7 @@ impl Store {
         Ok(Start::Running(Job { goal, inputs, run, locks, user, previous: BTreeMap::new(), round: 1 }))
     }
 
+    #[partial]
     #[unconfined]
     pub fn build(&mut self, wire: &mut Wire, targets: Vec<String>, mode: u32) -> Fallible<()> {
         let mut plan = self.plan(wire, targets, mode)?;
@@ -694,6 +715,7 @@ impl Store {
 }
 
 #[derive(Drop)]
+#[partial]
 enum Offer {
     Declined,
     Postponed,
@@ -701,6 +723,7 @@ enum Offer {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     fn offer(&mut self, wire: &mut Wire, goal: &Goal, inputs: &[String], available: bool) -> Fallible<Offer> {
         let mut agent = match self.hook.take() {

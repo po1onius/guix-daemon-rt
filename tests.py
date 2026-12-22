@@ -182,11 +182,11 @@ class DaemonBase(unittest.TestCase):
         for name in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
             self.env.pop(name, None)
 
-    def start(self, *options, executable=DAEMON, offload=False, substitutes=False):
+    def start(self, *options, executable=DAEMON, offload=False, substitutes=False, stderr=None):
         local = [] if offload else ["--no-offload"]
         cache = [] if substitutes else ["--no-substitutes"]
         process = subprocess.Popen([executable, "--listen", self.socket, *cache, *local,
-                                    "--allow-aslr", *options], env=self.env)
+                                    "--allow-aslr", *options], env=self.env, stderr=stderr)
         self.addCleanup(self.stop, process)
         for _ in range(300):
             if process.poll() is not None:
@@ -226,6 +226,67 @@ class DaemonBase(unittest.TestCase):
 
 
 class DaemonTests(DaemonBase):
+    def test_command_line(self):
+        for arguments, prefix in ((["--help"], b"Usage: guix-daemon"),
+                                  (["-M2", "-c", "1", "--version"], b"guix-daemon (GNU Guix)")):
+            output = subprocess.check_output([DAEMON, *arguments], env=self.env, timeout=5)
+            self.assertTrue(output.startswith(prefix), output)
+        missing = subprocess.run([DAEMON, "--listen"], env=self.env, timeout=5, capture_output=True)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("--listen 缺少参数".encode(), missing.stderr)
+        self.assertFalse(Path(self.socket).exists())
+
+    def test_broken_output_streams(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as broken:
+            result = subprocess.run([DAEMON, "--help"], env=self.env, timeout=5, stdout=broken, stderr=broken)
+            self.assertEqual(result.returncode, 1)
+            self.start("--debug", stderr=broken)
+            c = self.client()
+            self.assertEqual(Path(c.add("no-log", b"ok")).read_bytes(), b"ok")
+
+    def test_truncated_frame_closes_session(self):
+        self.start()
+        c = self.client()
+        c.options([("build-extra-chroot-dirs", "a" * 131073)])
+        c.sock.sendall(word(1) + word(65537) + b"x" * 65536)
+        c.sock.shutdown(socket.SHUT_WR)
+        with self.assertRaisesRegex(ProtocolError, "unexpected end-of-file"):
+            c.finish()
+        self.assertEqual(c.file.read(1), b"")
+        other = self.client()
+        self.assertEqual(Path(other.add("healthy", b"data")).read_bytes(), b"data")
+
+    def test_authentication_reply_limits(self):
+        config = Path(self.env["GUIX_CONFIGURATION_DIRECTORY"])
+        config.mkdir()
+        (config / "signing-key.sec").touch(mode=0o600)
+        reply = self.top / "reply"
+        helper = self.top / "guix"
+        helper.write_text(f"""#!{sys.executable}
+from pathlib import Path
+import sys
+assert sys.argv[1:] == ["authenticate"]
+assert sys.stdin.buffer.readline().startswith(b"sign ")
+sys.stdout.buffer.write(Path({str(reply)!r}).read_bytes())
+""")
+        helper.chmod(0o700)
+        self.env["GUIX"] = str(helper)
+        self.start()
+        c = self.client()
+        path = c.add("fixture", b"data")
+        request = blob(path) + word(1)
+        for response, error in ((b"0" * 24 + b" 2:ok", "invalid reply"),
+                                (b"0 " + b"0" * 24 + b":", "invalid reply"),
+                                (b"0 16777217:", "reply too long")):
+            reply.write_bytes(response)
+            with self.subTest(response=response), self.assertRaisesRegex(ProtocolError, error):
+                c.call(16, request)
+        reply.write_bytes(b"0" * 23 + b" " + b"0" * 22 + b"2:ok")
+        self.assertTrue(c.call(16, request).endswith(word(1) + blob(b"ok")))
+        c.assert_word(1)
+
     def test_versions_and_recovery(self):
         self.start()
         for minor in (1, 5, 8, 12, 14, 15, 96, 97, 100):
@@ -610,6 +671,16 @@ for request in sys.stdin:
         c = self.client()
         self.assertEqual(Path(c.add("ok", b"ok")).read_bytes(), b"ok")
 
+    def test_truncated_derivation(self):
+        self.start()
+        c = self.client()
+        for body in ('Derive([(', 'Derive([],[],["未结束\\', 'Derive([],[],[],"x","y",["a",',
+                     'Derive([],[],[],"x","y",[],[("key","value")'):
+            with self.subTest(body=body), self.assertRaisesRegex(ProtocolError, "error parsing derivation"):
+                c.add("truncated.drv", body)
+        c.call(23)
+        self.assertEqual(c.items(), [])
+
     def test_derivation_without_outputs(self):
         self.start("--disable-chroot")
         c = self.client()
@@ -701,26 +772,28 @@ for request in sys.stdin:
             self.assertTrue(original.samefile(sibling))
         self.assertTrue(original.samefile(c.add("same", expected)))
 
-    def pair(self, c, builder, name, script):
+    def multi_output(self, c, builder, name, script, outputs=("lib", "out")):
         script = json.dumps(script)
         shell = json.dumps(builder)
 
-        def encode(lib, out):
-            return (f'Derive([("lib","{lib}","",""),("out","{out}","","")],[],[{shell}],'
-                    f'"x86_64-linux",{shell},["-c",{script}],[("lib","{lib}"),("out","{out}")])').encode()
+        def encode(paths):
+            fields = ",".join(f'("{key}","{paths.get(key, "")}","","")' for key in outputs)
+            env = ",".join(f'("{key}","{paths.get(key, "")}")' for key in outputs)
+            return (f'Derive([{fields}],[],[{shell}],"x86_64-linux",{shell},'
+                    f'["-c",{script}],[{env}])').encode()
 
-        hashed = digest(encode("", ""))
-        lib = store_path(self.store, "output:lib", hashed, name + "-lib")
-        out = store_path(self.store, "output:out", hashed, name)
-        drv = c.add(name + ".drv", encode(lib, out), [builder])
-        return drv, lib, out
+        hashed = digest(encode({}))
+        paths = {key: store_path(self.store, "output:" + key, hashed, name if key == "out" else name + "-" + key)
+                 for key in outputs}
+        drv = c.add(name + ".drv", encode(paths), [builder])
+        return drv, *paths.values()
 
     def test_sibling_repair(self):
         self.start("--disable-chroot")
         c = self.client()
         builder = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
         script = 'echo library > "$lib"; printf "%65527s" _ > "$out"; echo "${lib##*/}" >> "$out"'
-        drv, lib, out = self.pair(c, builder, "paired", script)
+        drv, lib, out = self.multi_output(c, builder, "paired", script)
         c.call(9, strings([drv]) + word(0))
         c.assert_word(1)
         c.call(5, blob(out))
@@ -758,12 +831,32 @@ for request in sys.stdin:
         c.call(5, blob(path))
         self.assertEqual(c.items(), sorted(refs[:34]))
 
+    def test_shared_output_dependencies(self):
+        self.start("--disable-chroot")
+        c = self.client()
+        builder = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
+        keys = ("a", "b", "lib", "out")
+        script = 'echo "$lib" > "$lib"; echo "$lib" > "$a"; echo "$lib" > "$b"; echo "$a $b" > "$out"'
+        drv, a, b, lib, out = self.multi_output(c, builder, "shared", script, keys)
+        c.call(9, strings([drv]) + word(0))
+        c.assert_word(1)
+        for path, references in ((a, [lib]), (b, [lib]), (lib, [lib]), (out, sorted([a, b]))):
+            c.call(5, blob(path))
+            self.assertEqual(c.items(), references)
+        script = 'echo "$a" > "$lib"; echo "$b" > "$a"; echo "$lib" > "$b"; echo independent > "$out"'
+        drv, *paths = self.multi_output(c, builder, "indirect-cycle", script, keys)
+        with self.assertRaisesRegex(ProtocolError, "cycle in references"):
+            c.call(9, strings([drv]) + word(0))
+        self.assertFalse(any(Path(path).exists() for path in paths))
+        c.call(31, strings(paths))
+        self.assertEqual(c.items(), [])
+
     def test_cycles(self):
         self.start("--disable-chroot")
         c = self.client()
         builder = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
         script = 'echo "$out" > "$lib"; echo "$lib" > "$out"'
-        drv, lib, out = self.pair(c, builder, "cyclic", script)
+        drv, lib, out = self.multi_output(c, builder, "cyclic", script)
         with self.assertRaisesRegex(ProtocolError, "cycle"):
             c.call(9, strings([drv]) + word(0))
         self.assertFalse(Path(lib).exists() or Path(out).exists())

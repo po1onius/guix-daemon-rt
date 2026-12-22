@@ -23,6 +23,7 @@ pub enum Availability {
 }
 
 #[derive(Drop)]
+#[partial]
 struct Download {
     agent: Agent,
     item: Substitute,
@@ -33,16 +34,18 @@ struct Download {
 }
 
 impl Download {
+    #[partial]
     #[unconfined]
     fn progress(&mut self, wire: &mut Wire, ready: i32, settings: &Settings) -> Fallible<Option<String>> {
         self.watch.check_time(settings)?;
         if !self.agent.ready(ready) { return Ok(None); }
-        self.watch.touch();
+        self.watch.touch()?;
         self.agent.progress(wire, ready)
     }
 }
 
 impl Agent {
+    #[partial]
     #[unconfined]
     fn size(&mut self, wire: &mut Wire) -> Fallible<u64> {
         self.line(wire)?.parse().map_err(|_| "integer expected from substituter".into())
@@ -50,6 +53,7 @@ impl Agent {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     pub fn substitutes(&mut self, wire: &mut Wire, paths: &[String], details: bool) -> Fallible<Vec<Substitute>> {
         for path in paths { self.validate(path)?; }
@@ -89,6 +93,7 @@ impl Store {
         Ok(replies.into_values().collect())
     }
 
+    #[partial]
     #[unconfined]
     fn candidates(&mut self, wire: &mut Wire, path: &str,
                   items: &mut BTreeMap<String, Substitute>) -> Fallible<Availability> {
@@ -116,6 +121,7 @@ impl Store {
         Ok(Availability::Available)
     }
 
+    #[partial]
     #[unconfined]
     fn launch_download(&mut self, wire: &mut Wire, item: Substitute, repair: bool,
                        lock: OutputLock, pool: &mut Vec<Agent>) -> Fallible<Download> {
@@ -127,10 +133,11 @@ impl Store {
         let path = item.path.as_str();
         agent.write(format!("substitute {path} {}", stage.item).as_bytes())?;
         if self.settings.trace { wire.log(format!("@ substituter-started {path} substitute\n").as_bytes())?; }
-        if self.settings.debug { eprintln!("开始下载替代项 {path}，辅助进程 {}", agent.child.pid); }
-        Ok(Download { agent, item, stage, lock, watch: Watch::new(), repair })
+        if self.settings.debug { diagnostic!("开始下载替代项 {path}，辅助进程 {}", agent.child.pid); }
+        Ok(Download { agent, item, stage, lock, watch: Watch::new()?, repair })
     }
 
+    #[partial]
     #[unconfined]
     fn finish_download(&mut self, wire: &mut Wire, download: Download, status: &str) -> Fallible<Agent> {
         let Download { agent, item, stage, lock, repair, .. } = download;
@@ -160,7 +167,7 @@ impl Store {
             return Err("substitute NAR size changed between query and download".into());
         }
         if size != 0 && size != actual_size {
-            eprintln!("替代源声明 {path} 的归档大小为 {size}，本地重新归档为 {actual_size}，内容摘要一致");
+            diagnostic!("替代源声明 {path} 的归档大小为 {size}，本地重新归档为 {actual_size}，内容摘要一致");
         }
         let info = Info {
             path: item.path, deriver: item.deriver, hash, time: 0,
@@ -170,11 +177,13 @@ impl Store {
         Ok(agent)
     }
 
+    #[partial]
     #[unconfined]
     pub fn substitute(&mut self, wire: &mut Wire, path: &str, repair: bool) -> Fallible<bool> {
         Ok(matches!(self.obtain(wire, path, repair)?, Availability::Available))
     }
 
+    #[partial]
     #[unconfined]
     pub fn obtain(&mut self, wire: &mut Wire, path: &str, repair: bool) -> Fallible<Availability> {
         self.validate(path)?;

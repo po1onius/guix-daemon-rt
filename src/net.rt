@@ -1,11 +1,58 @@
 use std::{env, fs};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::linux::umask;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
+use std::rc::Rc;
 use crate::{checked, ffi, Fallible};
 use crate::config::Settings;
+
+struct Client {
+    fd: i32,
+}
+
+impl Drop for Client {
+    #[partial]
+    fn drop(&mut self) { ffi::close(self.fd); }
+}
+
+#[derive(Clone, Drop)]
+#[partial]
+pub struct Socket(Rc<Client>);
+
+impl AsRawFd for Socket {
+    fn as_raw_fd(&self) -> i32 { self.0.fd }
+}
+
+impl Read for Socket {
+    ghost read_gives = { λ _ old _ result _. specs.AtMost old result };
+
+    #[partial]
+    #[unconfined]
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        Ok(io::read(self.0.fd.cast_unsigned(), buffer)?)
+    }
+}
+
+impl Write for Socket {
+    ghost write_gives = { λ _ bytes result _. specs.AtMost bytes result };
+
+    #[partial]
+    #[unconfined]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(io::write(self.0.fd.cast_unsigned(), bytes)?)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        io::write_all(self.0.fd.cast_unsigned(), bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
 
 #[total]
 fn trusted(local: bool, uid: u32, owner: u32) -> bool
@@ -15,11 +62,13 @@ fn trusted(local: bool, uid: u32, owner: u32) -> bool
 }
 
 impl ffi::Peer {
+    #[partial]
     pub fn trusted(&self) -> bool {
         trusted(self.local, self.uid, ffi::getuid())
     }
 }
 
+#[partial]
 #[unconfined]
 fn bind(address: &str) -> Fallible<i32> {
     if address.starts_with('/') {
@@ -45,6 +94,7 @@ fn bind(address: &str) -> Fallible<i32> {
     Ok(TcpListener::bind((host, port))?.into_raw_fd())
 }
 
+#[partial]
 #[unconfined]
 fn activated_path(fd: i32) -> Fallible<Option<String>> {
     let mut address = [0u8; 128];
@@ -57,6 +107,7 @@ fn activated_path(fd: i32) -> Fallible<Option<String>> {
     Ok(std::str::from_utf8(path).ok().map(|path| path.to_string()))
 }
 
+#[partial]
 #[unconfined]
 fn listeners(settings: &mut Settings) -> Fallible<Vec<i32>> {
     let mut fds = Vec::new();
@@ -71,17 +122,18 @@ fn listeners(settings: &mut Settings) -> Fallible<Vec<i32>> {
         }
     }
     if !fds.is_empty() {
-        eprintln!("guix-daemon: 已接管 {} 个监听套接字", fds.len());
+        diagnostic!("guix-daemon: 已接管 {} 个监听套接字", fds.len());
         return Ok(fds);
     }
     for address in &settings.listen {
         let fd = bind(address).map_err(|error| format!("无法监听 {}: {}", address, error.message))?;
         fds.push(fd);
-        if settings.debug { eprintln!("guix-daemon: 开始监听 {address}"); }
+        if settings.debug { diagnostic!("guix-daemon: 开始监听 {address}"); }
     }
     Ok(fds)
 }
 
+#[partial]
 #[unconfined]
 pub fn serve(mut settings: Settings) -> Fallible<()> {
     umask(0o022);
@@ -90,7 +142,7 @@ pub fn serve(mut settings: Settings) -> Fallible<()> {
     checked(ffi::guix_children(true), "设置子进程回收方式")?;
     if settings.discover { crate::process::discover(&settings)?; }
     if ffi::getuid() == 0 && settings.group.is_empty() {
-        eprintln!("guix-daemon: 正以 root 运行，建议使用 --build-users-group 指定独立构建用户");
+        diagnostic!("guix-daemon: 正以 root 运行，建议使用 --build-users-group 指定独立构建用户");
     }
     loop {
         let ready = ffi::guix_poll(&listeners, -1);
@@ -100,14 +152,14 @@ pub fn serve(mut settings: Settings) -> Fallible<()> {
         let client = ffi::guix_accept(fd, &mut peer);
         if client == -4 || client == -11 { continue; }
         if let Err(error) = checked(client, "接收连接") {
-            eprintln!("guix-daemon: {}", error.message);
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            diagnostic!("guix-daemon: {}", error.message);
+            std::thread::try_sleep(std::time::Duration::from_millis(100))?;
             continue;
         }
+        let socket = Socket(Rc::new(Client { fd: client }));
         let process = ffi::fork();
         if process != 0 {
-            ffi::close(client);
-            if process < 0 { eprintln!("guix-daemon: 无法创建会话进程"); }
+            if process < 0 { diagnostic!("guix-daemon: 无法创建会话进程"); }
             continue;
         }
         for &listener in &listeners { ffi::close(listener); }
@@ -116,12 +168,12 @@ pub fn serve(mut settings: Settings) -> Fallible<()> {
         if peer.local && peer.pid > 0 && ffi::guix_set_argument(1, peer.pid.to_string().as_bytes()) < 0 {
             let title = format!("guix-daemon\0{}", peer.pid);
             if ffi::guix_set_argument(0, title.as_bytes()) < 0 && settings.debug {
-                eprintln!("会话进程参数空间不足，无法显示客户端进程号 {}", peer.pid);
+                diagnostic!("会话进程参数空间不足，无法显示客户端进程号 {}", peer.pid);
             }
         }
         if settings.debug {
-            eprintln!("guix-daemon: 接收连接 pid={} uid={} 本地={} 可信={}", peer.pid, peer.uid, peer.local, peer.trusted());
+            diagnostic!("guix-daemon: 接收连接 pid={} uid={} 本地={} 可信={}", peer.pid, peer.uid, peer.local, peer.trusted());
         }
-        return crate::wire::session(client, peer, &settings);
+        return crate::wire::session(socket, peer, &settings);
     }
 }

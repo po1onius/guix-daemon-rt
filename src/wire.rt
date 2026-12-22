@@ -1,7 +1,7 @@
-use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use crate::{ffi, Fallible};
 use crate::config::Settings;
+use crate::net::Socket;
 
 pub const NEXT: u64 = 0x6f6c6d67;
 pub const READ: u64 = 0x64617461;
@@ -18,14 +18,16 @@ pub fn padding(size: usize) -> usize
 }
 
 #[derive(Drop)]
+#[partial]
 pub struct Wire {
-    pub input: BufReader<File>,
-    pub output: BufWriter<File>,
+    pub input: BufReader<Socket>,
+    pub output: BufWriter<Socket>,
     pub minor: u32,
     pub peer: ffi::Peer,
 }
 
 impl Wire {
+    #[partial]
     #[unconfined]
     pub fn long(&mut self) -> Fallible<u64> {
         let mut bytes = [0u8; 8];
@@ -33,28 +35,40 @@ impl Wire {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    #[partial]
     #[unconfined]
     pub fn int(&mut self) -> Fallible<u32> {
         u32::try_from(self.long()?).map_err(|_| "implementation cannot deal with > 32-bit integers".into())
     }
 
+    #[partial]
     #[unconfined]
     pub fn flag(&mut self) -> Fallible<bool> {
         Ok(self.int()? != 0)
     }
 
+    #[partial]
     #[unconfined]
     pub fn bytes(&mut self, limit: usize) -> Fallible<Vec<u8>> {
         let len = self.int()? as usize;
         if len > limit { return Err("string is too long".into()); }
         let mut bytes = Vec::new();
-        let mut reader = self.input.by_ref().take(len as u64);
-        reader.read_to_end(&mut bytes)?;
-        if bytes.len() != len { return Err("unexpected end-of-file".into()); }
+        while bytes.len() < len {
+            let data = match self.input.fill_buf() {
+                Ok(data) => data,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if data.is_empty() { return Err("unexpected end-of-file".into()); }
+            let count = data.len().min(len - bytes.len());
+            bytes.extend_from_slice(&data[..count]);
+            self.input.consume(count);
+        }
         self.align(len)?;
         Ok(bytes)
     }
 
+    #[partial]
     #[unconfined]
     pub fn align(&mut self, len: usize) -> Fallible<()> {
         let mut pad = [0u8; 8];
@@ -63,6 +77,7 @@ impl Wire {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn text(&mut self) -> Fallible<String> {
         let text = String::from_utf8(self.bytes(16_777_216)?).map_err(|_| "invalid UTF-8")?;
@@ -70,12 +85,14 @@ impl Wire {
         Ok(text)
     }
 
+    #[partial]
     #[unconfined]
     pub fn number(&mut self, value: u64) -> Fallible<()> {
         self.output.write_all(&value.to_le_bytes())?;
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn put(&mut self, data: &[u8]) -> Fallible<()> {
         self.number(data.len() as u64)?;
@@ -84,17 +101,20 @@ impl Wire {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn string(&mut self, value: &str) -> Fallible<()> {
         self.put(value.as_bytes())
     }
 
+    #[partial]
     #[unconfined]
     pub fn flush(&mut self) -> Fallible<()> {
         self.output.flush()?;
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn fail(&mut self, error: &crate::Failure) -> Fallible<()> {
         self.number(ERROR)?;
@@ -103,6 +123,7 @@ impl Wire {
         self.flush()
     }
 
+    #[partial]
     #[unconfined]
     fn hello(&mut self) -> Fallible<bool> {
         if self.int()? != 0x6e697863 { return Err("protocol mismatch".into()); }
@@ -119,16 +140,16 @@ impl Wire {
     }
 }
 
+#[partial]
 #[unconfined]
-pub fn session(fd: i32, peer: ffi::Peer, settings: &Settings) -> Fallible<()> {
-    let socket = ffi::take_file(fd);
+pub fn session(socket: Socket, peer: ffi::Peer, settings: &Settings) -> Fallible<()> {
     let mut wire = Wire {
-        input: BufReader::with_capacity(65536, socket.try_clone()?),
+        input: BufReader::with_capacity(65536, socket.clone()),
         output: BufWriter::with_capacity(65536, socket),
         peer, minor: 0,
     };
     let reserve = wire.hello()?;
-    if settings.debug { eprintln!("协商协议 1.{}，预留空间={reserve}", wire.minor); }
+    if settings.debug { diagnostic!("协商协议 1.{}，预留空间={reserve}", wire.minor); }
     let mut store = match crate::store::Store::open(settings, peer, reserve) {
         Ok(store) => store,
         Err(error) => {
@@ -142,7 +163,7 @@ pub fn session(fd: i32, peer: ffi::Peer, settings: &Settings) -> Fallible<()> {
     while !wire.input.fill_buf()?.is_empty() {
         let op = wire.int()?;
         count = count.saturating_add(1);
-        if settings.debug { eprintln!("会话 {} 第 {count} 次请求，操作码 {op}", ffi::getpid()); }
+        if settings.debug { diagnostic!("会话 {} 第 {count} 次请求，操作码 {op}", ffi::getpid()); }
         let request = match wire.request(&mut store, op) {
             Ok(request) => request,
             Err(error) => {
@@ -153,16 +174,17 @@ pub fn session(fd: i32, peer: ffi::Peer, settings: &Settings) -> Fallible<()> {
         match store.execute(request, &mut wire) {
             Ok(reply) => wire.reply(reply)?,
             Err(error) => {
-                if settings.debug { eprintln!("操作 {op} 失败: {}", error.message); }
+                if settings.debug { diagnostic!("操作 {op} 失败: {}", error.message); }
                 wire.fail(&error)?;
             }
         }
     }
-    if settings.debug { eprintln!("会话 {} 结束，处理了 {count} 次请求", ffi::getpid()); }
+    if settings.debug { diagnostic!("会话 {} 结束，处理了 {count} 次请求", ffi::getpid()); }
     Ok(())
 }
 
 impl Wire {
+    #[partial]
     #[unconfined]
     pub fn log(&mut self, bytes: &[u8]) -> Fallible<()> {
         self.number(NEXT)?;
@@ -170,6 +192,7 @@ impl Wire {
         self.flush()
     }
 
+    #[partial]
     #[unconfined]
     pub fn wait(&self, fds: &[i32], timeout: i32) -> Fallible<i32> {
         use std::os::fd::AsRawFd;

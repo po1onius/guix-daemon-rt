@@ -20,37 +20,40 @@ pub struct Info {
     pub references: Vec<String>,
 }
 
-#[never_panics]
+#[total]
 pub fn check_outputs(infos: &[Info]) -> Fallible<()> {
     if infos.len() < 2 { return Ok(()); }
-    let mut group = BTreeMap::new();
-    for info in infos {
-        if group.insert(info.path.as_str(), info).is_some() {
-            return Err(format!("duplicate output `{}'", info.path).into());
-        }
-    }
-    let mut done = HashSet::new();
+    let mut pending = BTreeMap::new();
     let mut active = HashSet::new();
     let mut stack = Vec::new();
-    for info in infos { stack.push((info, false)); }
+    for info in infos {
+        if pending.insert(info.path.as_str(), info).is_some() {
+            return Err(format!("duplicate output `{}'", info.path).into());
+        }
+        stack.push((info, false));
+    }
     while let Some((info, back)) = stack.pop() {
         let path = info.path.as_str();
         if back {
             active.remove(path);
-            done.insert(path);
             continue;
         }
-        if done.contains(path) { continue; }
-        if !active.insert(path) { return Err(format!("cycle in references of `{path}'").into()); }
+        if pending.remove(path).is_none() { continue; }
+        active.insert(path);
         stack.push((info, true));
         for reference in &info.references {
             if reference == path { continue; }
-            if let Some(&next) = group.get(reference.as_str()) { stack.push((next, false)); }
+            if let Some(&next) = pending.get(reference.as_str()) {
+                stack.push((next, false));
+            } else if active.contains(reference.as_str()) {
+                return Err(format!("cycle in references of `{reference}'").into());
+            }
         }
     }
     Ok(())
 }
 
+#[partial]
 fn database_error(code: i32) -> Failure {
     let mut bytes = [0u8; 1024];
     let count = ffi::guix_sql_error(&mut bytes).min(1024);
@@ -58,19 +61,23 @@ fn database_error(code: i32) -> Failure {
     format!("SQLite 错误 {code}: {message}").into()
 }
 
+#[partial]
 fn check(code: i32) -> Fallible<()> {
     if code == 0 { Ok(()) } else { Err(database_error(code)) }
 }
 
 impl Drop for Database {
+    #[partial]
     fn drop(&mut self) { ffi::guix_sql_close(); }
 }
 
 impl Drop for Rows<'_> {
+    #[partial]
     fn drop(&mut self) { ffi::guix_sql_reset(self.id); }
 }
 
 impl Rows<'_> {
+    #[partial]
     pub fn next(&mut self) -> Fallible<bool> {
         match ffi::guix_sql_step(self.id) {
             100 => Ok(true),
@@ -79,6 +86,7 @@ impl Rows<'_> {
         }
     }
 
+    #[partial]
     pub fn text(&self, index: i32) -> Fallible<String> {
         let mut buf = [0u8; 256];
         let n = ffi::guix_sql_column(self.id, index, &mut buf);
@@ -96,12 +104,14 @@ impl Rows<'_> {
         String::from_utf8(bytes).map_err(|_| "数据库字段含无效 UTF-8".into())
     }
 
+    #[partial]
     fn number(&self, index: i32) -> Fallible<u64> {
         self.text(index)?.parse().map_err(|_| "数据库字段含无效数字".into())
     }
 }
 
 impl Database {
+    #[partial]
     pub fn open(dir: &str, create: bool) -> Fallible<Database> {
         let db = Database { statements: BTreeMap::new() };
         let path = format!("{dir}/db.sqlite");
@@ -112,10 +122,12 @@ impl Database {
         Ok(db)
     }
 
+    #[partial]
     pub fn exec(&self, sql: &str) -> Fallible<()> {
         check(ffi::guix_sql_exec(sql.as_bytes()))
     }
 
+    #[partial]
     pub fn query(&mut self, sql: &'static str, args: &[&str]) -> Fallible<Rows<'_>> {
         let id = match self.statements.get(&sql) {
             Some(&id) => id,
@@ -134,12 +146,14 @@ impl Database {
         Ok(rows)
     }
 
+    #[partial]
     pub fn run(&mut self, sql: &'static str, args: &[&str]) -> Fallible<()> {
         let mut rows = self.query(sql, args)?;
         while rows.next()? {}
         Ok(())
     }
 
+    #[partial]
     pub fn strings(&mut self, sql: &'static str, args: &[&str]) -> Fallible<Vec<String>> {
         let mut rows = self.query(sql, args)?;
         let mut result = Vec::new();
@@ -147,20 +161,24 @@ impl Database {
         Ok(result)
     }
 
+    #[partial]
     pub fn valid(&mut self, path: &str) -> Fallible<bool> {
         self.query("SELECT 1 FROM ValidPaths WHERE path=?", &[path])?.next()
     }
 
+    #[partial]
     pub fn last_path_id(&mut self) -> Fallible<u64> {
         let mut row = self.query("SELECT coalesce(max(id),0) FROM ValidPaths", &[])?;
         if !row.next()? { return Err("无法确定存储项编号上界".into()); }
         row.number(0)
     }
 
+    #[partial]
     pub fn failed(&mut self, path: &str) -> Fallible<bool> {
         self.query("SELECT 1 FROM FailedPaths WHERE path=?", &[path])?.next()
     }
 
+    #[partial]
     pub fn lookup(&mut self, store: &str, part: &str) -> Fallible<String> {
         if part.len() != 32 { return Err("invalid hash part".into()); }
         if !crate::paths::prefix(part.as_bytes()) { return Ok(String::new()); }
@@ -173,26 +191,32 @@ impl Database {
         Ok(String::new())
     }
 
+    #[partial]
     pub fn refs(&mut self, path: &str) -> Fallible<Vec<String>> {
         self.strings("SELECT path FROM ValidPaths JOIN Refs ON id=reference WHERE referrer=(SELECT id FROM ValidPaths WHERE path=?) ORDER BY path", &[path])
     }
 
+    #[partial]
     pub fn referrers(&mut self, path: &str) -> Fallible<Vec<String>> {
         self.strings("SELECT path FROM ValidPaths JOIN Refs ON id=referrer WHERE reference=(SELECT id FROM ValidPaths WHERE path=?) ORDER BY path", &[path])
     }
 
+    #[partial]
     pub fn derivers(&mut self, path: &str) -> Fallible<Vec<String>> {
         self.strings("SELECT DISTINCT v.path FROM ValidPaths v JOIN DerivationOutputs d ON v.id=d.drv WHERE d.path=? ORDER BY v.path", &[path])
     }
 
+    #[partial]
     pub fn outputs(&mut self, path: &str) -> Fallible<Vec<String>> {
         self.strings("SELECT path FROM DerivationOutputs WHERE drv=(SELECT id FROM ValidPaths WHERE path=?) ORDER BY path", &[path])
     }
 
+    #[partial]
     pub fn require(&mut self, path: &str) -> Fallible<()> {
         if self.valid(path)? { Ok(()) } else { Err(invalid(path)) }
     }
 
+    #[partial]
     pub fn info(&mut self, path: &str) -> Fallible<Info> {
         let mut rows = self.query("SELECT substr(hash,8),registrationTime,deriver,coalesce(narSize,0) FROM ValidPaths WHERE path=? AND substr(hash,1,7)='sha256:'", &[path])?;
         if !rows.next()? { return Err(invalid(path)); }
@@ -204,11 +228,13 @@ impl Database {
         Ok(Info { path: path.to_string(), hash, time, deriver, size, references: self.refs(path)? })
     }
 
+    #[partial]
     pub fn insert(&mut self, info: &Info) -> Fallible<()> {
         self.run("INSERT INTO ValidPaths(path,hash,registrationTime,deriver,narSize) VALUES(?,'sha256:'||?,CASE WHEN ?3='0' THEN strftime('%s','now') ELSE ?3 END,nullif(?4,''),?5) ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,narSize=excluded.narSize",
             &[&info.path, &info.hash, &info.time.to_string(), &info.deriver, &info.size.to_string()])
     }
 
+    #[partial]
     pub fn link(&mut self, info: &Info) -> Fallible<()> {
         for reference in &info.references {
             self.run("INSERT OR IGNORE INTO Refs(referrer,reference) VALUES((SELECT id FROM ValidPaths WHERE path=?),(SELECT id FROM ValidPaths WHERE path=?))", &[&info.path, reference])?;
@@ -217,6 +243,7 @@ impl Database {
         Ok(())
     }
 
+    #[partial]
     pub fn clear_failed(&mut self, paths: &[String]) -> Fallible<()> {
         for path in paths {
             self.run("DELETE FROM FailedPaths WHERE ?1='*' OR path=?1 OR path IN (SELECT d.path FROM DerivationOutputs d JOIN ValidPaths v ON d.drv=v.id WHERE v.path=?1)", &[path])?;
@@ -225,7 +252,7 @@ impl Database {
     }
 }
 
-#[never_panics]
+#[total]
 fn invalid(path: &str) -> Failure {
     format!("path `{path}' is not valid").into()
 }

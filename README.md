@@ -29,6 +29,28 @@ guix build --check -f guix.scm
 
 [guix.scm](guix.scm) 提供 `guix-daemon-rattle` 包，包含 SQLite、libgcrypt、zlib、libbz2、slirp4netns 和 libnftables 等依赖。当前工具链生成的 ELF 不能执行 `strip`，包定义已关闭该步骤。
 
+### 用 rattle-bin 本地验证
+
+当前频道提供 `rattle-bin@2026.12.22` 时，可以直接使用它提供的预编译 `rattle` 命令。此路径需要信任该二进制。验证脚本仍从固定的完整源码归档检查逻辑、Linux 模型和标准库。首次运行 `library` 后，修改 daemon 只需重跑 `check` 或 `release`。
+
+```sh
+export RATTLE_SOURCE="$(guix build --source rattle@0.0-0.3237c14)"
+export RATTLE_BUILD="$PWD/rattle-build/total"
+guix shell rattle-bin -- bash verify.sh library
+guix shell rattle-bin -- bash verify.sh check
+```
+
+`check` 检查全局 `#![total]` 和 `#![never_panics]` 标记、daemon 定理、MIR 类型和静态初始化。`release` 包含这些检查，还会链接 C 库、执行最终的 `verdict` 并核对外部符号及每个符号的无 panic 假设。
+
+```sh
+export GUIX_BIN="$(dirname "$(command -v guix)")"
+guix shell rattle-bin gcc-toolchain libgcrypt libgpg-error sqlite zlib bzip2 nftables slirp4netns -- \
+  bash -c 'export CPPFLAGS="-DHAVE_BZLIB_H -DHAVE_LIBNFTABLES" LIBS="-lsqlite3 -lgcrypt -lz -lbz2 -lnftables"
+           export SLIRP4NETNS="$(command -v slirp4netns)"
+           bash verify.sh release'
+python3 -B tests.py "$RATTLE_BUILD/guix-daemon"
+```
+
 ## 试运行
 
 先在临时目录里启动，使用另一终端连接打印出的套接字。以下示例禁用替代源和远程构建。结束时用 Ctrl-C 停止测试进程，再清理这个临时目录。
@@ -78,15 +100,18 @@ NIX_STORE_DIR="$root/store" GUIX_DAEMON_SOCKET="$root/socket" guix build hello -
 ## 实现与证明范围
 
 - `wire.rt` 负责字节流，`protocol.rt` 定义请求和响应。可恢复的业务错误在完整读取请求后返回。帧截断和非法填充会终止当前会话。
-- `net.rt` 在本地会话子进程中将客户端 PID 写入 `/proc/PID/cmdline` 显示的第二个参数，供 `guix processes` 识别。原参数过短时会尝试将首个参数缩短为 `guix-daemon`，若空间仍不足则保留原参数并输出调试日志。主进程的参数不变。
+- `net.rt` 接管客户端套接字。会话的读写缓冲区共享同一个描述符，最后一个持有者释放时关闭连接。读写契约保证成功返回的字节数不超过缓冲区长度。
+- 本地会话子进程将客户端 PID 写入 `/proc/PID/cmdline` 显示的第二个参数，供 `guix processes` 识别。原参数过短时会尝试将首个参数缩短为 `guix-daemon`，若空间仍不足则保留原参数并输出调试日志。主进程的参数不变。
 - `nar.rt` 用显式栈处理目录和字节文件名，在同一遍流中生成归档摘要、内容摘要并查找引用。大文件和大文本按 64 KiB 分块读写。引用扫描保留块尾 31 字节，根据候选标识的相邻字节计算步长，命中时比较完整标识。
 - `store.rt`、`db.rt` 和 `files.rt` 管理暂存、输出锁和批量登记。多输出之间允许自引用，拒绝跨输出环。顶层普通文件去重时复用当前操作已计算的 NAR 摘要，遇到损坏的缓存链接时原子替换该链接。
 - `gc.rt` 使用 SQLite 递归查询标记可达路径，每批读取至多 256 个候选项，并先删除引用它们的死路径。登记事务持有共享 GC 锁，回收在独占锁内记录存储项编号上界，分批查询时排除随后登记的新项。全量回收在锁外清理已移走的目录。限量回收分开统计已释放的磁盘块和可能由去重索引持有的块，后者只有在最后的缓存链接成功删除后才计入已释放空间。
 - `plan.rt` 对派生图去重并调度依赖，`build.rt` 管理任务、构建轮次、检查和修复。`--keep-going` 下，准备和运行阶段的错误只阻止依赖相应目标的任务，超时优先于永久失败。本地并发额度独立于远程构建。Linux 隔离使用命名空间、只读输入挂载及独立构建身份。固定输出沙箱通过 slirp4netns 和 TUN 联网，缺失时保持网络隔离。内置下载按 Guix 的约定在沙箱外调用 `guix perform-download`。
 - `substitute.rt` 按依赖层批量查询替代源，在取得各输出锁后并发下载已就绪的项。`--max-jobs=0` 仍保留一个下载位置。若目标可下载但替代源缺少依赖，构建输入完成后只重试一次。
 - `verify.sh` 先检查 Rattle 逻辑和 Linux 模型，再使用上游各标准库的筛选规则生成分片定理。上游部分标准库模块有未完成的证明，最终验证要求实际使用的代码具备所需证明。daemon 自身没有跳过的模块，也没有使用跳过证明的构建模式。
-- `specs/` 和 `proofs/` 中的 AnTT 定义配合源码契约，约束存储名称、归档目录项、填充长度和权限判定等性质。派生解析、引用扫描、调度队列等纯函数使用 `#[never_panics]` 或 `#[total]`。I/O 函数使用 Rattle 的 `#[unconfined]`。这些证明没有覆盖整个协议的行为等价性、系统调用的效果或崩溃恢复。
-- 只有 `src/ffi.rt` 声明外部调用和接管原始文件描述符。`ffi/` 负责 C ABI、系统调用、SQLite、libgcrypt 和压缩库适配。构建为每个外部符号分别授权，并逐项核对 `.axioms`。带 FFI 的 Rattle 验证结论针对 MIR，依赖这些契约、编译后端、链接过程、libc 和外部库。该工具链仍处于研究预览阶段。
+- [src/main.rt](src/main.rt) 同时启用 `#![total]` 和 `#![never_panics]`。所有 daemon 的 Rattle 函数都要求无 panic，默认还要求终止。命令行和派生解析、路径编码、引用扫描、摘要重写、构建队列和多输出环检测均按 `total` 验证。[specs/](specs/) 和 [proofs/](proofs/) 中的 AnTT 定义还约束存储名称、归档目录项、填充长度和权限判定等性质。
+- [循环证明](proofs/Invariants.antt) 使用剩余输入长度、待处理位数或待处理目标数作为递减量。多输出环检测使用 `待访问输出数 × 2^64 + 栈长`。每次展开输出都会将它从待访问表删除，[删除引理](proofs/Lib.antt) 保证表长减少。栈长始终小于 `2^64`，因此即使压入新的引用，递减量也会变小。其余迭代只会缩短栈。
+- 常驻监听、阻塞 I/O、进程控制、未承诺返回的外部调用，以及依赖它们的调用者和析构函数显式标为 `#[partial]`，只取消终止要求。`#[unconfined]` 允许执行 I/O 或退出。读取时钟或写入命令行输出失败时返回错误，写入标准错误流的诊断失败时继续处理。证明没有覆盖资源耗尽、整个协议的行为等价性、系统调用的效果或崩溃恢复。
+- `src/ffi.rt` 集中声明外部调用。`ffi/` 负责 C ABI、系统调用、SQLite、libgcrypt 和压缩库适配。全局契约不会自动约束外部声明，每个 C 符号都显式声明 `#[never_panics]`。这些声明是构建逐项核对的外部假设，C 实现未经 Rattle 证明。最终结论针对 MIR，依赖 `.axioms` 中的契约、编译后端、链接过程、libc 和外部库。该工具链仍处于研究预览阶段。
 
 ## 测试与基准
 

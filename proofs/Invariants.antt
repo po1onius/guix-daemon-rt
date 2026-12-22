@@ -1,7 +1,11 @@
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ThisTarget, length, ⊤, ◌<◌, ◌≤◌, ◌+◌, ◌*◌, ◌^◌
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.daemon.crate.given use paths-suffix-given, nar-ordinary-given, paths-digits-given
+from Rattle.daemon.crate.given use paths-base32-given, nar-impl-References-search-given, files-substitute-given
+from Rattle.daemon.crate.given use derivation-impl-Parser-string-given, derivation-impl-Parser-strings-given, derivation-impl-Parser-parse-given
+from Rattle.daemon.crate.given use process-environment-given, plan-impl-Plan-next-given, db-check_outputs-given
+from Rattle.daemon.crate.given use config-parse-given
 from Rattle.daemon.specs use store_suffix, nar_bytes, hash_digits
 from std.Path use ◌≡◌
 
@@ -18,4 +22,74 @@ nar-ordinary = record {
 abbrev pub paths-digits {𝓁} : paths-digits-given {𝓁, _}
 paths-digits = record {
     loop-byte = λ now. hash_digits now.byte-iterator ≡ hash_digits now.data.now;
+}
+
+abbrev pub paths-base32 {𝓁} : paths-base32-given {𝓁, _}
+paths-base32 = record {
+    loop-byte = λ now. now.bits < 5;
+    loop-bits = λ now. now.bits ≤ 12;
+    loop-bits-measure = λ now. now.bits;
+}
+
+abbrev pub nar-impl-References-search {𝓁} : nar-impl-References-search-given {𝓁, _}
+nar-impl-References-search = record {
+    loop-bytes = λ now. length now.bytes.now ≤ length now.args.bytes.now;
+    loop-bytes-measure = λ now. length now.bytes;
+}
+
+abbrev pub files-substitute {𝓁} : files-substitute-given {𝓁, _}
+files-substitute = record {
+    loop-original = λ _. ⊤;
+    loop-cursor = λ now. length now.cursor.old ≤ length now.args.bytes.old;
+    loop-cursor-measure = λ now. length now.cursor;
+}
+
+abbrev pub derivation-impl-Parser-string {𝓁} : derivation-impl-Parser-string-given {𝓁, _}
+derivation-impl-Parser-string = record {
+    loop-text = λ now. length now.text ≤ length now.args.self.old.rest.now;
+    loop-text-measure = λ now. length now.text;
+}
+
+abbrev pub derivation-impl-Parser-strings {𝓁} : derivation-impl-Parser-strings-given {𝓁, _}
+derivation-impl-Parser-strings = record {
+    loop-self = λ now. length now.self.old.rest.now ≤ length now.args.self.old.rest.now;
+    loop-self-measure = λ now. length now.self.rest.now;
+}
+
+abbrev pub derivation-impl-Parser-parse {𝓁} : derivation-impl-Parser-parse-given {𝓁, _}
+derivation-impl-Parser-parse = record {
+    loop-self = λ _. ⊤;
+    loop-self-measure = λ now. length now.self.rest.now;
+    loop-self-2 = λ _. ⊤;
+    loop-self-2-measure = λ now. length now.self.rest.now;
+    loop-id = λ _. ⊤;
+    loop-source = λ _. ⊤;
+    loop-self-3 = λ _. ⊤;
+    loop-self-3-measure = λ now. length now.self.rest.now;
+}
+
+abbrev pub process-environment {𝓁} : process-environment-given {𝓁, _}
+process-environment = record {
+    loop-key = λ _. ⊤;
+    loop-key-measure = λ now. length now.key-iterator;
+}
+
+abbrev pub config-parse {𝓁} : config-parse-given {𝓁, _}
+config-parse = record {
+    loop-arguments = λ _. ⊤;
+    loop-arguments-measure = λ now. length now.arguments;
+}
+
+abbrev pub plan-impl-Plan-next {𝓁} : plan-impl-Plan-next-given {𝓁, _}
+plan-impl-Plan-next = record {
+    loop-self = λ _. ⊤;
+    loop-self-measure = λ now. length now.self.goals;
+}
+
+abbrev pub db-check_outputs {𝓁} : db-check_outputs-given {𝓁, _}
+db-check_outputs = record {
+    loop-info = λ _. ⊤;
+    loop-stack = λ _. ⊤;
+    loop-stack-measure = λ now. length now.pending * (2 ^ 64) + length now.stack;
+    loop-reference = λ _. ⊤;
 }

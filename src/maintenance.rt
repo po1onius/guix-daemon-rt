@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use crate::{ffi, files, locks, nar, paths, store::Store, wire::Wire, Fallible};
 
+#[partial]
 #[unconfined]
 fn replace_link(source: &[u8], target: &[u8], link: &str, parent: Option<&[u8]>) -> Fallible<()> {
     let mut index = 0u32;
@@ -39,6 +40,7 @@ pub struct Links {
 impl Links {
     pub fn new() -> Links { Links { verified: HashMap::new() } }
 
+    #[partial]
     #[unconfined]
     fn share(&mut self, store: &str, path: &[u8], parent: Option<&[u8]>, meta: &fs::Metadata, hash: Vec<u8>) -> Fallible<()> {
         let source = (meta.dev(), meta.ino());
@@ -74,13 +76,14 @@ impl Links {
             self.verified.insert(key, hash);
             replace_link(link.as_bytes(), path, &link, parent)?;
         } else {
-            eprintln!("去重缓存的内容或元数据不符，使用已校验文件替换 {link}");
+            diagnostic!("去重缓存的内容或元数据不符，使用已校验文件替换 {link}");
             replace_link(path, link.as_bytes(), &link, None)?;
             self.verified.insert(source, hash);
         }
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn deduplicate(&mut self, store: &str, root: &str, digest: Option<&str>) -> Fallible<()> {
         let mut pending = vec![(root.as_bytes().to_vec(), None::<Vec<u8>>)];
@@ -105,6 +108,7 @@ impl Links {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     fn repair_item(&mut self, wire: &mut Wire, path: &str) -> Fallible<()> {
         self.roots.add(path)?;
@@ -118,6 +122,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn optimize(&mut self) -> Fallible<()> {
         let mut links = Links::new();
@@ -129,6 +134,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn verify(&mut self, wire: &mut Wire, contents: bool, repair: bool) -> Fallible<bool> {
         if repair && !wire.peer.trusted() { return Err("you are not privileged to repair paths".into()); }

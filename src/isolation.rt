@@ -15,6 +15,7 @@ const RECURSIVE: u64 = 16384;
 const RDONLY: u64 = 1;
 
 #[derive(Drop)]
+#[partial]
 pub struct Account {
     pub uid: u32,
     pub gid: u32,
@@ -22,6 +23,7 @@ pub struct Account {
 }
 
 impl Account {
+    #[partial]
     #[unconfined]
     pub fn reserve(settings: &Settings, used: &HashSet<u32>) -> Fallible<Option<Account>> {
         if settings.group.is_empty() { return Ok(None); }
@@ -39,6 +41,7 @@ impl Account {
         Err(format!("构建用户组 {} 暂无可用用户", settings.group).into())
     }
 
+    #[partial]
     fn switch(&self) -> Fallible<()> {
         if ffi::setresgid(self.gid, self.gid, self.gid) != 0 || ffi::getgid() != self.gid {
             return Err("切换构建组失败".into());
@@ -51,12 +54,14 @@ impl Account {
     }
 }
 
+#[partial]
 fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &str) -> Fallible<()> {
     checked(ffi::guix_mount(source.as_bytes(), target.as_bytes(), kind.as_bytes(), flags, data.as_bytes()),
         &format!("挂载 {source} 到 {target}"))?;
     Ok(())
 }
 
+#[partial]
 #[unconfined]
 pub fn writable(store: &str) -> Fallible<()> {
     if !files::volume(store)?.0 { return Ok(()); }
@@ -67,6 +72,7 @@ pub fn writable(store: &str) -> Fallible<()> {
     mount("", store, "", BIND | REMOUNT, "")
 }
 
+#[partial]
 #[unconfined]
 fn bind(source: &str, target: &str, readonly: bool) -> Fallible<()> {
     let meta = fs::symlink_metadata(source)?;
@@ -85,6 +91,7 @@ fn bind(source: &str, target: &str, readonly: bool) -> Fallible<()> {
     Ok(())
 }
 
+#[partial]
 #[unconfined]
 fn pid_namespace() -> Fallible<()> {
     let pid = ffi::fork();
@@ -99,7 +106,7 @@ fn pid_namespace() -> Fallible<()> {
     Ok(())
 }
 
-#[never_panics]
+#[total]
 fn hosts(data: &[u8], ipv6: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for line in data.split(|&b| b == b'\n') {
@@ -121,6 +128,7 @@ fn hosts(data: &[u8], ipv6: bool) -> Vec<u8> {
     out
 }
 
+#[partial]
 #[unconfined]
 fn etc(root: &str, uid: u32, gid: u32, fixed: bool, network: Option<&Setup>, host_loopback: bool) -> Fallible<()> {
     fs::write(format!("{root}/etc/passwd"),
@@ -145,6 +153,7 @@ fn etc(root: &str, uid: u32, gid: u32, fixed: bool, network: Option<&Setup>, hos
 }
 
 #[derive(Drop)]
+#[partial]
 pub struct Sandbox<'a> {
     pub root: &'a str,
     pub settings: &'a Settings,
@@ -157,6 +166,7 @@ pub struct Sandbox<'a> {
 }
 
 impl Sandbox<'_> {
+    #[partial]
     #[unconfined]
     fn prepare(&self) -> Fallible<()> {
         let root = self.root;
@@ -210,6 +220,7 @@ impl Sandbox<'_> {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn enter(&self) -> Fallible<()> {
         if let Some(user) = self.account { checked(ffi::guix_initgroups(user.uid, user.gid), "设置构建辅助组")?; }
@@ -255,6 +266,7 @@ impl Sandbox<'_> {
 }
 
 #[derive(Drop)]
+#[partial]
 pub struct Network {
     program: String,
     client: Setup,
@@ -262,13 +274,14 @@ pub struct Network {
 }
 
 #[derive(Drop)]
+#[partial]
 pub struct Setup {
     stream: std::os::unix::net::UnixStream,
     ipv6: bool,
     global: bool,
 }
 
-#[never_panics]
+#[total]
 fn ip6(prefix: u16, host: u8) -> [u8; 16] {
     let [a, b] = prefix.to_be_bytes();
     let mut address = [0u8; 16];
@@ -278,6 +291,7 @@ fn ip6(prefix: u16, host: u8) -> [u8; 16] {
     address
 }
 
+#[partial]
 #[unconfined]
 fn forward_loopback(debug: bool) {
     let rules = b"add table ip guix\nadd chain ip guix output { type nat hook output priority -100; }\nadd rule ip guix output ip daddr 127.0.0.1 dnat to 10.0.2.2\n";
@@ -286,10 +300,11 @@ fn forward_loopback(debug: bool) {
     if debug && code != 0 {
         let detail = message.get(..code.cast_unsigned() as usize)
             .and_then(|bytes| std::str::from_utf8(bytes).ok()).unwrap_or("系统不支持地址转换");
-        eprintln!("guix-daemon: 构建网络无法转发 127.0.0.1，保留 slirp 默认路由，错误 {code}，{}", detail.trim());
+        diagnostic!("guix-daemon: 构建网络无法转发 127.0.0.1，保留 slirp 默认路由，错误 {code}，{}", detail.trim());
     }
 }
 
+#[partial]
 fn configure_v6(global: bool) -> Fallible<()> {
     let tap = checked(ffi::guix_ifindex(b"tap0"), "获取构建网络接口")?;
     let gateway = ip6(0xfd00, 2);
@@ -304,6 +319,7 @@ fn configure_v6(global: bool) -> Fallible<()> {
 }
 
 impl Setup {
+    #[partial]
     #[unconfined]
     fn configure(&self) -> Fallible<()> {
         use std::io::{Read, Write};
@@ -324,6 +340,7 @@ impl Setup {
 }
 
 impl Network {
+    #[partial]
     #[unconfined]
     pub fn new(needed: bool) -> Fallible<Option<Network>> {
         if !needed || !fs::exists("/dev/net/tun")? { return Ok(None); }
@@ -337,9 +354,11 @@ impl Network {
         Ok(Some(Network { program, client: Setup { stream, ipv6, global }, server }))
     }
 
+    #[partial]
     #[unconfined]
     pub fn into_client(self) -> Setup { self.client }
 
+    #[partial]
     #[unconfined]
     pub fn start(self, pid: i32, loopback: bool, wire: &Wire) -> Fallible<crate::process::Child> {
         use std::io::{Read, Write, pipe};

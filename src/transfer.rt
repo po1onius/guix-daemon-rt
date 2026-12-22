@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, Cursor, Read};
+use std::io::{Cursor, Read};
 use std::os::unix::fs::MetadataExt;
 use crate::db::Info;
 use crate::nar::{Input, Output, Source};
@@ -10,15 +10,21 @@ use crate::{files, paths, wire::Wire, Fallible};
 const MAGIC: u64 = 0x4558494e;
 
 impl Agent {
+    #[partial]
     #[unconfined]
     fn auth_field(&mut self, separator: u8) -> Fallible<usize> {
-        let mut field = Vec::new();
-        self.receive.by_ref().take(24).read_until(separator, &mut field)?;
-        if field.pop() != Some(separator) { return Err("invalid reply from guix authenticate".into()); }
-        std::str::from_utf8(&field).map_err(|_| "invalid authentication response")?.parse()
-            .map_err(|_| "invalid number from guix authenticate".into())
+        let mut field = [0u8; 24];
+        for i in 0..field.len() {
+            self.receive.read_exact(std::slice::from_mut(&mut field[i]))?;
+            if field[i] == separator {
+                return std::str::from_utf8(&field[..i]).map_err(|_| "invalid authentication response")?.parse()
+                    .map_err(|_| "invalid number from guix authenticate".into());
+            }
+        }
+        Err("invalid reply from guix authenticate".into())
     }
 
+    #[partial]
     #[unconfined]
     fn auth_reply(&mut self, command: &[u8]) -> Fallible<Vec<u8>> {
         self.write(command)?;
@@ -36,6 +42,7 @@ impl Agent {
 }
 
 impl Store {
+    #[partial]
     #[unconfined]
     fn authenticate(&mut self, command: &[u8]) -> Fallible<Vec<u8>> {
         let mut agent = match self.auth.take() {
@@ -47,6 +54,7 @@ impl Store {
         Ok(result)
     }
 
+    #[partial]
     #[unconfined]
     fn sign(&mut self, digest: &str) -> Fallible<Vec<u8>> {
         let dir = std::env::var("GUIX_CONFIGURATION_DIRECTORY").unwrap_or_else(|_| env!("CONFIG").to_string());
@@ -58,6 +66,7 @@ impl Store {
         self.authenticate(format!("sign {}:{key} {}:{digest}", key.len(), digest.len()).as_bytes())
     }
 
+    #[partial]
     #[unconfined]
     fn verify_signature(&mut self, signature: &[u8], digest: &str) -> Fallible<()> {
         let mut command = format!("verify {}:", signature.len()).into_bytes();
@@ -69,6 +78,7 @@ impl Store {
         Ok(())
     }
 
+    #[partial]
     #[unconfined]
     pub fn export(&mut self, wire: &mut Wire, path: &str, sign: bool) -> Fallible<()> {
         self.validate(path)?;
@@ -95,6 +105,7 @@ impl Store {
         out.flush()
     }
 
+    #[partial]
     #[unconfined]
     fn content_addressed(&self, info: &Info, unpacked: &str) -> Fallible<bool> {
         if !info.deriver.is_empty() { return Ok(false); }
@@ -110,6 +121,7 @@ impl Store {
         Ok(info.references.is_empty() && paths::fixed(store, false, "sha256", &digest, name)? == info.path)
     }
 
+    #[partial]
     #[unconfined]
     pub fn import(&mut self, wire: &mut Wire) -> Fallible<Vec<String>> {
         let mut input = Input::new(Source::Tunnel(wire, Cursor::new(Vec::new())), "sha256", false)?;
