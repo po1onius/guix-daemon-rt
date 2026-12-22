@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.daemon.crate.given use paths-suffix-given, nar-ordinary-given, paths-digits-given
+from Rattle.daemon.specs use store_suffix, nar_bytes, hash_digits
+from std.Path use ◌≡◌
+
+abbrev pub paths-suffix {𝓁} : paths-suffix-given {𝓁, _}
+paths-suffix = record {
+    loop-byte = λ now. store_suffix now.byte-iterator ≡ store_suffix now.data.now;
+}
+
+abbrev pub nar-ordinary {𝓁} : nar-ordinary-given {𝓁, _}
+nar-ordinary = record {
+    loop-byte = λ now. nar_bytes now.byte-iterator ≡ nar_bytes now.data.now;
+}
+
+abbrev pub paths-digits {𝓁} : paths-digits-given {𝓁, _}
+paths-digits = record {
+    loop-byte = λ now. hash_digits now.byte-iterator ≡ hash_digits now.data.now;
+}

@@ -1,0 +1,187 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use crate::{ffi, Fallible};
+use crate::config::Settings;
+
+pub const NEXT: u64 = 0x6f6c6d67;
+pub const READ: u64 = 0x64617461;
+pub const WRITE: u64 = 0x64617416;
+pub const LAST: u64 = 0x616c7473;
+pub const ERROR: u64 = 0x63787470;
+
+#[total]
+pub fn padding(size: usize) -> usize
+    ensures { result < 8 }
+    ensures { (size + result) % 8 ≡ 0 }
+{
+    (8 - size % 8) % 8
+}
+
+#[derive(Drop)]
+pub struct Wire {
+    pub input: BufReader<File>,
+    pub output: BufWriter<File>,
+    pub minor: u32,
+    pub peer: ffi::Peer,
+}
+
+impl Wire {
+    #[unconfined]
+    pub fn long(&mut self) -> Fallible<u64> {
+        let mut bytes = [0u8; 8];
+        self.input.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    #[unconfined]
+    pub fn int(&mut self) -> Fallible<u32> {
+        u32::try_from(self.long()?).map_err(|_| "implementation cannot deal with > 32-bit integers".into())
+    }
+
+    #[unconfined]
+    pub fn flag(&mut self) -> Fallible<bool> {
+        Ok(self.int()? != 0)
+    }
+
+    #[unconfined]
+    pub fn bytes(&mut self, limit: usize) -> Fallible<Vec<u8>> {
+        let len = self.int()? as usize;
+        if len > limit { return Err("string is too long".into()); }
+        let mut bytes = Vec::new();
+        let mut reader = self.input.by_ref().take(len as u64);
+        reader.read_to_end(&mut bytes)?;
+        if bytes.len() != len { return Err("unexpected end-of-file".into()); }
+        self.align(len)?;
+        Ok(bytes)
+    }
+
+    #[unconfined]
+    pub fn align(&mut self, len: usize) -> Fallible<()> {
+        let mut pad = [0u8; 8];
+        self.input.read_exact(&mut pad[..padding(len)])?;
+        if pad != [0u8; 8] { return Err("non-zero padding".into()); }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn text(&mut self) -> Fallible<String> {
+        let text = String::from_utf8(self.bytes(16_777_216)?).map_err(|_| "invalid UTF-8")?;
+        if text.contains('\0') { return Err("unexpected null byte".into()); }
+        Ok(text)
+    }
+
+    #[unconfined]
+    pub fn number(&mut self, value: u64) -> Fallible<()> {
+        self.output.write_all(&value.to_le_bytes())?;
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn put(&mut self, data: &[u8]) -> Fallible<()> {
+        self.number(data.len() as u64)?;
+        self.output.write_all(data)?;
+        self.output.write_all(&[0u8; 8][..padding(data.len())])?;
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn string(&mut self, value: &str) -> Fallible<()> {
+        self.put(value.as_bytes())
+    }
+
+    #[unconfined]
+    pub fn flush(&mut self) -> Fallible<()> {
+        self.output.flush()?;
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn fail(&mut self, error: &crate::Failure) -> Fallible<()> {
+        self.number(ERROR)?;
+        self.string(&error.message)?;
+        if self.minor >= 8 { self.number(error.status as u64)?; }
+        self.flush()
+    }
+
+    #[unconfined]
+    fn hello(&mut self) -> Fallible<bool> {
+        if self.int()? != 0x6e697863 { return Err("protocol mismatch".into()); }
+        self.number(0x6478696f)?;
+        self.number(0x164)?;
+        self.flush()?;
+        let version = self.int()?;
+        if version & 0xff00 != 0x100 { return Err("unsupported protocol version".into()); }
+        self.minor = version & 255;
+        if self.minor >= 14 && self.flag()? {
+            ffi::guix_affinity(self.int()?);
+        }
+        Ok(self.minor < 11 || self.flag()?)
+    }
+}
+
+#[unconfined]
+pub fn session(fd: i32, peer: ffi::Peer, settings: &Settings) -> Fallible<()> {
+    let socket = ffi::take_file(fd);
+    let mut wire = Wire {
+        input: BufReader::with_capacity(65536, socket.try_clone()?),
+        output: BufWriter::with_capacity(65536, socket),
+        peer, minor: 0,
+    };
+    let reserve = wire.hello()?;
+    if settings.debug { eprintln!("协商协议 1.{}，预留空间={reserve}", wire.minor); }
+    let mut store = match crate::store::Store::open(settings, peer, reserve) {
+        Ok(store) => store,
+        Err(error) => {
+            wire.fail(&error)?;
+            return Err(error);
+        }
+    };
+    wire.number(LAST)?;
+    wire.flush()?;
+    let mut count = 0u64;
+    while !wire.input.fill_buf()?.is_empty() {
+        let op = wire.int()?;
+        count = count.saturating_add(1);
+        if settings.debug { eprintln!("会话 {} 第 {count} 次请求，操作码 {op}", ffi::getpid()); }
+        let request = match wire.request(&mut store, op) {
+            Ok(request) => request,
+            Err(error) => {
+                wire.fail(&error)?;
+                return Err(error);
+            }
+        };
+        match store.execute(request, &mut wire) {
+            Ok(reply) => wire.reply(reply)?,
+            Err(error) => {
+                if settings.debug { eprintln!("操作 {op} 失败: {}", error.message); }
+                wire.fail(&error)?;
+            }
+        }
+    }
+    if settings.debug { eprintln!("会话 {} 结束，处理了 {count} 次请求", ffi::getpid()); }
+    Ok(())
+}
+
+impl Wire {
+    #[unconfined]
+    pub fn log(&mut self, bytes: &[u8]) -> Fallible<()> {
+        self.number(NEXT)?;
+        self.put(bytes)?;
+        self.flush()
+    }
+
+    #[unconfined]
+    pub fn wait(&self, fds: &[i32], timeout: i32) -> Fallible<i32> {
+        use std::os::fd::AsRawFd;
+        let client = self.input.get_ref().as_raw_fd();
+        let mut all = vec![client];
+        all.extend_from_slice(fds);
+        loop {
+            let rc = ffi::guix_poll(&all, timeout);
+            if rc == -4 { continue; }
+            let fd = crate::checked(rc, "等待工作进程")?.saturating_sub(1);
+            if fd == client { return Err("等待操作时客户端连接中断".into()); }
+            return Ok(fd);
+        }
+    }
+}

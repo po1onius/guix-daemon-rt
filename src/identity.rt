@@ -1,0 +1,67 @@
+use std::fs;
+use std::io::{Read, Write, PipeReader, pipe};
+use crate::{checked, ffi, process, store, Fallible};
+
+const USER: i32 = 0x10000000;
+const GUEST_KVM: u32 = 40000;
+
+#[unconfined]
+pub fn kvm() -> Option<u32> {
+    if !fs::exists("/dev/kvm").ok()? { return None; }
+    let (gid, _) = store::group("kvm").ok()?;
+    if gid == ffi::getgid() { return None; }
+    let mut groups = [0u8; 256];
+    let n = usize::try_from(std::os::linux::getgroups(64, &mut groups)).ok()?;
+    for bytes in groups.chunks_exact(4).take(n) {
+        if bytes == gid.to_ne_bytes() { return Some(gid); }
+    }
+    None
+}
+
+#[unconfined]
+fn map_extra(mut ready: PipeReader, pid: i32, gid: u32, guest: u32, extra: u32) -> Fallible<()> {
+    let mut token = [0u8; 1];
+    ready.read_exact(&mut token)?;
+    if token != [1] { return Err("构建组映射同步失败".into()); }
+    if ffi::getuid() == 0 {
+        fs::write(format!("/proc/{pid}/gid_map"), format!("{guest} {gid} 1\n{GUEST_KVM} {extra} 1\n"))?;
+        ffi::_exit(0);
+    }
+    let mapper = process::find("newgidmap")?.ok_or("找不到 newgidmap")?;
+    let argv = [mapper.clone(), pid.to_string(), guest.to_string(), gid.to_string(), "1".to_string(),
+        GUEST_KVM.to_string(), extra.to_string(), "1".to_string()];
+    process::exec(&mapper, &argv, &process::environment())
+}
+
+#[unconfined]
+pub fn enter(user: u32, group: u32, kvm: Option<u32>) -> Fallible<Option<u32>> {
+    let uid = ffi::getuid();
+    let gid = ffi::getgid();
+    let pid = ffi::getpid();
+    let helper = if let Some(extra) = kvm {
+        let (ready, writer) = pipe()?;
+        let Some(child) = process::fork()? else {
+            drop(writer);
+            process::finish(map_extra(ready, pid, gid, group, extra));
+        };
+        Some((child, writer))
+    } else { None };
+    checked(ffi::guix_unshare(USER), "创建用户命名空间")?;
+    fs::write("/proc/self/uid_map", format!("{user} {uid} 1\n"))?;
+    let mut mapped = None;
+    if let Some((mut child, mut writer)) = helper {
+        writer.write_all(&[1])?;
+        drop(writer);
+        if child.wait(true)? == Some(0) {
+            mapped = Some(GUEST_KVM);
+        } else {
+            eprintln!("无法映射 kvm 辅助组，将仅映射主组");
+        }
+    }
+    if mapped.is_none() {
+        fs::write("/proc/self/setgroups", "deny")?;
+        fs::write("/proc/self/gid_map", format!("{group} {gid} 1\n"))?;
+    }
+    if ffi::getuid() != user || ffi::getgid() != group { return Err("构建身份映射失败".into()); }
+    Ok(mapped)
+}

@@ -1,0 +1,127 @@
+use std::{env, fs};
+use std::net::TcpListener;
+use std::os::fd::IntoRawFd;
+use std::os::linux::umask;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixListener;
+use crate::{checked, ffi, Fallible};
+use crate::config::Settings;
+
+#[total]
+fn trusted(local: bool, uid: u32, owner: u32) -> bool
+    ensures { result ≡ true ↔ (local ≡ true) × ((uid ≡ 0) ⊎ (uid ≡ owner)) }
+{
+    local && (uid == 0 || uid == owner)
+}
+
+impl ffi::Peer {
+    pub fn trusted(&self) -> bool {
+        trusted(self.local, self.uid, ffi::getuid())
+    }
+}
+
+#[unconfined]
+fn bind(address: &str) -> Fallible<i32> {
+    if address.starts_with('/') {
+        let (dir, name) = address.rsplit_once('/').ok_or("缺少套接字路径")?;
+        let parent = if dir.is_empty() { "/" } else { dir };
+        fs::create_dir_all(parent)?;
+        env::set_current_dir(parent)?;
+        if let Ok(meta) = fs::symlink_metadata(name) {
+            if !meta.file_type().is_socket() {
+                return Err(format!("拒绝覆盖非套接字文件 {address}").into());
+            }
+            fs::remove_file(name)?;
+        }
+        umask(0o111);
+        let result = UnixListener::bind(name);
+        umask(0o022);
+        env::set_current_dir("/")?;
+        return Ok(result?.into_raw_fd());
+    }
+    let (host, port) = address.rsplit_once(':').unwrap_or((address, "44146"));
+    let port = port.parse::<u16>().map_err(|_| "无效端口")?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Ok(TcpListener::bind((host, port))?.into_raw_fd())
+}
+
+#[unconfined]
+fn activated_path(fd: i32) -> Fallible<Option<String>> {
+    let mut address = [0u8; 128];
+    let mut length = [128u8, 0, 0, 0];
+    let result = std::os::linux::getsockname(fd.cast_unsigned(), &mut address, &mut length);
+    if result != 0 { return Err(format!("读取激活套接字地址失败，错误码 {result}").into()); }
+    let Some([1, 0, name @ ..]) = address.get(..u32::from_ne_bytes(length) as usize) else { return Ok(None) };
+    if !name.starts_with(b"/") { return Ok(None); }
+    let path = name.strip_suffix(&[0]).unwrap_or(name);
+    Ok(std::str::from_utf8(path).ok().map(|path| path.to_string()))
+}
+
+#[unconfined]
+fn listeners(settings: &mut Settings) -> Fallible<Vec<i32>> {
+    let mut fds = Vec::new();
+    if env::var("LISTEN_PID").ok() == Some(ffi::getpid().to_string()) {
+        let count = env::var("LISTEN_FDS").unwrap_or_default().parse::<i32>().unwrap_or(0);
+        if count > 0 { settings.listen.clear(); }
+        for index in 0..count {
+            let fd = index.checked_add(3).ok_or("监听描述符超出范围")?;
+            checked(ffi::guix_activate(fd), "接管监听套接字")?;
+            if let Some(path) = activated_path(fd)? { settings.listen.push(path); }
+            fds.push(fd);
+        }
+    }
+    if !fds.is_empty() {
+        eprintln!("guix-daemon: 已接管 {} 个监听套接字", fds.len());
+        return Ok(fds);
+    }
+    for address in &settings.listen {
+        let fd = bind(address).map_err(|error| format!("无法监听 {}: {}", address, error.message))?;
+        fds.push(fd);
+        if settings.debug { eprintln!("guix-daemon: 开始监听 {address}"); }
+    }
+    Ok(fds)
+}
+
+#[unconfined]
+pub fn serve(mut settings: Settings) -> Fallible<()> {
+    umask(0o022);
+    let listeners = listeners(&mut settings)?;
+    env::set_current_dir("/")?;
+    checked(ffi::guix_children(true), "设置子进程回收方式")?;
+    if settings.discover { crate::process::discover(&settings)?; }
+    if ffi::getuid() == 0 && settings.group.is_empty() {
+        eprintln!("guix-daemon: 正以 root 运行，建议使用 --build-users-group 指定独立构建用户");
+    }
+    loop {
+        let ready = ffi::guix_poll(&listeners, -1);
+        if ready == -4 || ready == 0 { continue; }
+        let fd = checked(ready, "等待连接")?.saturating_sub(1);
+        let mut peer = ffi::Peer { uid: u32::MAX, gid: u32::MAX, pid: -1, local: false };
+        let client = ffi::guix_accept(fd, &mut peer);
+        if client == -4 || client == -11 { continue; }
+        if let Err(error) = checked(client, "接收连接") {
+            eprintln!("guix-daemon: {}", error.message);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        let process = ffi::fork();
+        if process != 0 {
+            ffi::close(client);
+            if process < 0 { eprintln!("guix-daemon: 无法创建会话进程"); }
+            continue;
+        }
+        for &listener in &listeners { ffi::close(listener); }
+        checked(ffi::guix_children(false), "恢复子进程信号")?;
+        if ffi::setsid() < 0 { return Err("无法创建会话".into()); }
+        if peer.local && peer.pid > 0 && ffi::guix_set_argument(1, peer.pid.to_string().as_bytes()) < 0 {
+            let title = format!("guix-daemon\0{}", peer.pid);
+            if ffi::guix_set_argument(0, title.as_bytes()) < 0 && settings.debug {
+                eprintln!("会话进程参数空间不足，无法显示客户端进程号 {}", peer.pid);
+            }
+        }
+        if settings.debug {
+            eprintln!("guix-daemon: 接收连接 pid={} uid={} 本地={} 可信={}", peer.pid, peer.uid, peer.local, peer.trusted());
+        }
+        return crate::wire::session(client, peer, &settings);
+    }
+}

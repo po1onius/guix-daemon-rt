@@ -1,0 +1,480 @@
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::os::unix::fs::{symlink, MetadataExt};
+use crate::paths::Digest;
+use crate::wire::{padding, Wire, READ, WRITE};
+use crate::{files, Fallible};
+
+const MAGIC: &[u8] = b"nix-archive-1";
+
+#[total]
+fn ordinary(data: &[u8]) -> bool
+    ensures { result ≡ specs.nar_bytes data.now }
+{
+    for &byte in data {
+        if byte == 0 || byte == b'/' { return false; }
+    }
+    true
+}
+
+#[total]
+fn component(name: &[u8]) -> bool
+    ensures { result ≡ specs.nar_component name.now }
+{
+    let Some((first, tail)) = name.split_first() else { return false };
+    let Some((second, rest)) = tail.split_first() else { return *first != b'.' && ordinary(name) };
+    if rest.is_empty() && *first == b'.' && *second == b'.' { return false; }
+    ordinary(name)
+}
+
+#[derive(Drop)]
+pub enum Source<'a> {
+    Socket(&'a mut Wire),
+    Tunnel(&'a mut Wire, Cursor<Vec<u8>>),
+}
+
+#[derive(Drop)]
+pub struct Hashes {
+    pub archive: Digest,
+    extra: Option<Digest>,
+    flat: bool,
+}
+
+impl Hashes {
+    fn new(algorithm: &str, flat: bool) -> Fallible<Hashes> {
+        let extra = if algorithm == "sha256" && !flat { None } else { Some(Digest::new(algorithm)?) };
+        Ok(Hashes { archive: Digest::new("sha256")?, extra, flat })
+    }
+
+    fn feed(&mut self, data: &[u8], contents: bool) {
+        self.archive.update(data);
+        if let Some(extra) = &mut self.extra {
+            if !self.flat || contents { extra.update(data); }
+        }
+    }
+
+    pub fn content(&self) -> Fallible<Vec<u8>> {
+        self.extra.as_ref().unwrap_or(&self.archive).finish()
+    }
+}
+
+#[derive(Drop)]
+pub struct Input<'a> {
+    source: Source<'a>,
+    pub hashes: Hashes,
+}
+
+impl<'a> Input<'a> {
+    pub fn new(source: Source<'a>, algorithm: &str, flat: bool) -> Fallible<Self> {
+        Ok(Input { source, hashes: Hashes::new(algorithm, flat)? })
+    }
+
+    #[unconfined]
+    fn pull(&mut self, data: &mut [u8], contents: bool) -> Fallible<()> {
+        match &mut self.source {
+            Source::Socket(wire) => wire.input.read_exact(data)?,
+            Source::Tunnel(wire, cursor) => {
+                let mut left = &mut *data;
+                while !left.is_empty() {
+                    let read = cursor.read(left)?;
+                    if read == 0 {
+                        wire.number(READ)?;
+                        wire.number(65536)?;
+                        wire.flush()?;
+                        let part = wire.bytes(65536)?;
+                        if part.is_empty() { return Err("unexpected end-of-file".into()); }
+                        *cursor = Cursor::new(part);
+                    } else {
+                        left = left.get_mut(read..).ok_or("读取长度异常")?;
+                    }
+                }
+            }
+        }
+        self.hashes.feed(data, contents);
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn number(&mut self) -> Fallible<u64> {
+        let mut bytes = [0u8; 8];
+        self.pull(&mut bytes, false)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    #[unconfined]
+    fn align(&mut self, len: usize) -> Fallible<()> {
+        let mut zeros = [0u8; 8];
+        self.pull(&mut zeros[..padding(len)], false)?;
+        if zeros != [0u8; 8] { return Err("non-zero padding".into()); }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn bytes(&mut self, max: usize) -> Fallible<Vec<u8>> {
+        let len = self.number()? as usize;
+        if len > max { return Err("bad archive: string too long".into()); }
+        let mut bytes = vec![0u8; len];
+        self.pull(&mut bytes, false)?;
+        self.align(len)?;
+        Ok(bytes)
+    }
+
+    #[unconfined]
+    pub fn text(&mut self) -> Fallible<String> {
+        String::from_utf8(self.bytes(4096)?).map_err(|_| "bad archive: invalid string".into())
+    }
+
+    #[unconfined]
+    fn expect(&mut self, tag: &[u8]) -> Fallible<()> {
+        if self.bytes(32)?.as_slice() == tag { return Ok(()); }
+        Err("bad archive: unexpected tag".into())
+    }
+
+    #[unconfined]
+    fn regular(&mut self, path: &[u8], buffer: &mut [u8]) -> Fallible<()> {
+        let tag = self.bytes(32)?;
+        let executable = tag.as_slice() == b"executable";
+        if executable {
+            self.expect(b"")?;
+            self.expect(b"contents")?;
+        } else if tag.as_slice() != b"contents" {
+            return Err("bad archive: expected contents tag".into());
+        }
+        let mut file = files::create(path)?;
+        let size = self.number()? as usize;
+        if executable && self.hashes.flat {
+            let mut plain = Output::new(None, &[])?;
+            plain.plain_header(size as u64)?;
+            self.hashes.archive = plain.hashes.archive;
+        }
+        let mut remaining = size;
+        while remaining > 0 {
+            let chunk = remaining.min(buffer.len());
+            let data = buffer.get_mut(..chunk).ok_or("归档片段长度异常")?;
+            self.pull(data, true)?;
+            file.write_all(data)?;
+            remaining = remaining.saturating_sub(chunk);
+        }
+        file.close()?;
+        self.align(size)?;
+        self.expect(b")")?;
+        files::normalize(path, executable && !self.hashes.flat, false)
+    }
+
+    #[unconfined]
+    pub fn restore(&mut self, root: &str) -> Fallible<()> {
+        self.expect(MAGIC)?;
+        let mut dirs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut buffer = vec![0u8; 65536];
+        let mut path = root.as_bytes().to_vec();
+        loop {
+            self.expect(b"(")?;
+            self.expect(b"type")?;
+            let kind = self.bytes(32)?;
+            let mut directory = false;
+            match kind.as_slice() {
+                b"regular" => self.regular(&path, &mut buffer)?,
+                b"symlink" => {
+                    self.expect(b"target")?;
+                    let target = self.bytes(4096)?;
+                    if target.contains(&0) { return Err("bad archive: invalid link".into()); }
+                    self.expect(b")")?;
+                    symlink(OsStr::from_bytes(&target), OsStr::from_bytes(&path))?;
+                    files::normalize(&path, false, true)?;
+                }
+                b"directory" => {
+                    fs::create_dir(OsStr::from_bytes(&path))?;
+                    dirs.push((path, Vec::new()));
+                    directory = true;
+                }
+                _ => return Err("bad archive: unknown type".into()),
+            }
+            loop {
+                let Some((parent, previous)) = dirs.pop() else { return Ok(()) };
+                if !directory { self.expect(b")")?; }
+                directory = false;
+                let tag = self.bytes(32)?;
+                if tag.as_slice() == b")" {
+                    files::normalize(&parent, true, false)?;
+                    continue;
+                }
+                if tag.as_slice() != b"entry" { return Err("bad archive: expected entry tag".into()); }
+                self.expect(b"(")?;
+                self.expect(b"name")?;
+                let name = self.bytes(255)?;
+                if !component(&name) {
+                    return Err("NAR contains invalid file name".into());
+                }
+                if name <= previous { return Err("NAR directory is not sorted".into()); }
+                self.expect(b"node")?;
+                path = files::child(&parent, &name);
+                dirs.push((parent, name));
+                break;
+            }
+        }
+    }
+}
+
+#[total]
+fn bucket(left: u8, right: u8) -> usize
+    ensures { result < 1024 }
+    ensures { result ≡ (left * 37 + right) % 1024 }
+{
+    (left as usize * 37 + right as usize) % 1024
+}
+
+#[derive(Drop)]
+struct References {
+    possible: HashMap<Vec<u8>, String>,
+    found: Vec<String>,
+    tail: Vec<u8>,
+    shifts: [u8; 1024],
+}
+
+impl References {
+    #[never_panics]
+    fn new(candidates: &[String]) -> References {
+        let mut shifts = [31u8; 1024];
+        let mut possible = HashMap::new();
+        for path in candidates {
+            let Some((_, base)) = path.rsplit_once('/') else { continue };
+            let Some((part, _)) = base.split_once('-') else { continue };
+            let bytes = part.as_bytes();
+            if bytes.len() != 32 { continue; }
+            for (pair, distance) in bytes.windows(2).rev().zip(0u8..31) {
+                let Some([a, b]) = pair.first_chunk::<2>() else { continue };
+                let entry = &mut shifts[bucket(*a, *b)];
+                *entry = (*entry).min(distance);
+            }
+            possible.insert(bytes.to_vec(), path.clone());
+        }
+        References { possible, found: Vec::new(), tail: Vec::new(), shifts }
+    }
+
+    #[never_panics]
+    fn search(&mut self, mut bytes: &[u8]) {
+        while let Some(window) = bytes.first_chunk::<32>() {
+            let shift = self.shifts[bucket(window[30], window[31])];
+            if shift == 0 {
+                if let Some(path) = self.possible.remove(window.as_slice()) {
+                    self.found.push(path);
+                    if self.possible.is_empty() { return; }
+                }
+            }
+            let Some(rest) = bytes.get(shift.max(1) as usize..) else { return };
+            bytes = rest;
+        }
+    }
+
+    #[never_panics]
+    fn scan(&mut self, bytes: &[u8]) {
+        if self.possible.is_empty() || bytes.is_empty() { return; }
+        let mut overlap = std::mem::take(&mut self.tail);
+        overlap.extend_from_slice(&bytes[..bytes.len().min(31)]);
+        self.search(&overlap);
+        if let Some(last) = bytes.last_chunk::<31>() {
+            self.search(bytes);
+            overlap.clear();
+            overlap.extend_from_slice(last);
+        } else if overlap.len() > 31 {
+            let start = overlap.len() - 31;
+            overlap.copy_within(start.., 0);
+            overlap.truncate(31);
+        }
+        self.tail = overlap;
+    }
+}
+
+#[derive(Drop)]
+pub struct Output<'a> {
+    pub hashes: Hashes,
+    wire: Option<&'a mut Wire>,
+    buffer: Vec<u8>,
+    references: References,
+}
+
+#[derive(Drop)]
+enum Emit {
+    Node(Vec<u8>),
+    Entry(Vec<u8>, Vec<u8>),
+    Close,
+}
+
+impl<'a> Output<'a> {
+    pub fn new(wire: Option<&'a mut Wire>, candidates: &[String]) -> Fallible<Self> {
+        Self::checking(wire, candidates, "sha256", false)
+    }
+
+    pub fn checking(wire: Option<&'a mut Wire>, candidates: &[String], algorithm: &str, flat: bool) -> Fallible<Self> {
+        Ok(Output {
+            hashes: Hashes::new(algorithm, flat)?, wire,
+            buffer: Vec::new(), references: References::new(candidates),
+        })
+    }
+
+    #[unconfined]
+    pub fn flush(&mut self) -> Fallible<()> {
+        if let Some(wire) = &mut self.wire {
+            if !self.buffer.is_empty() {
+                wire.number(WRITE)?;
+                wire.put(&self.buffer)?;
+                self.buffer.clear();
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn write(&mut self, bytes: &[u8]) -> Fallible<()> {
+        self.emit(bytes, false)
+    }
+
+    #[unconfined]
+    fn emit(&mut self, bytes: &[u8], contents: bool) -> Fallible<()> {
+        self.hashes.feed(bytes, contents);
+        self.references.scan(bytes);
+        if self.wire.is_some() {
+            self.buffer.extend_from_slice(bytes);
+            if self.buffer.len() >= 65536 { self.flush()?; }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn number(&mut self, number: u64) -> Fallible<()> {
+        self.write(&number.to_le_bytes())
+    }
+
+    #[unconfined]
+    fn align(&mut self, size: usize) -> Fallible<()> {
+        self.write(&[0u8; 8][..padding(size)])
+    }
+
+    #[unconfined]
+    pub fn bytes(&mut self, data: &[u8]) -> Fallible<()> {
+        self.number(data.len() as u64)?;
+        self.write(data)?;
+        self.align(data.len())
+    }
+
+    #[unconfined]
+    fn regular(&mut self, executable: bool, size: u64) -> Fallible<()> {
+        self.bytes(b"regular")?;
+        if executable {
+            self.bytes(b"executable")?;
+            self.bytes(b"")?;
+        }
+        self.bytes(b"contents")?;
+        self.number(size)
+    }
+
+    #[unconfined]
+    fn start(&mut self) -> Fallible<()> {
+        self.bytes(b"(")?;
+        self.bytes(b"type")
+    }
+
+    #[unconfined]
+    fn plain_header(&mut self, size: u64) -> Fallible<()> {
+        self.bytes(MAGIC)?;
+        self.start()?;
+        self.regular(false, size)
+    }
+
+    #[unconfined]
+    pub fn memory(&mut self, data: &[u8]) -> Fallible<()> {
+        self.plain_header(data.len() as u64)?;
+        self.emit(data, true)?;
+        self.align(data.len())?;
+        self.bytes(b")")
+    }
+
+    #[unconfined]
+    pub fn spool(&mut self, path: &str, wire: &mut Wire, size: usize) -> Fallible<()> {
+        self.plain_header(size as u64)?;
+        let mut file = files::create(path.as_bytes())?;
+        let mut buffer = vec![0u8; 65536];
+        let mut left = size;
+        while left != 0 {
+            let count = left.min(buffer.len());
+            let bytes = buffer.get_mut(..count).ok_or("文本块长度异常")?;
+            wire.input.read_exact(bytes)?;
+            file.write_all(bytes)?;
+            self.emit(bytes, true)?;
+            left = left.saturating_sub(count);
+        }
+        file.close()?;
+        files::normalize(path.as_bytes(), false, false)?;
+        self.align(size)?;
+        self.bytes(b")")
+    }
+
+    #[unconfined]
+    pub fn dump(&mut self, path: &[u8]) -> Fallible<()> {
+        self.bytes(MAGIC)?;
+        let mut work = vec![Emit::Node(path.to_vec())];
+        let mut scratch = vec![0u8; 65536];
+        while let Some(action) = work.pop() {
+            match action {
+                Emit::Close => self.bytes(b")")?,
+                Emit::Entry(file, name) => {
+                    self.bytes(b"entry")?;
+                    self.bytes(b"(")?;
+                    self.bytes(b"name")?;
+                    self.bytes(&name)?;
+                    self.bytes(b"node")?;
+                    work.push(Emit::Close);
+                    work.push(Emit::Node(file));
+                }
+                Emit::Node(file) => {
+                    let raw = OsStr::from_bytes(&file);
+                    let meta = fs::symlink_metadata(raw)?;
+                    self.start()?;
+                    work.push(Emit::Close);
+                    if meta.is_symlink() {
+                        self.bytes(b"symlink")?;
+                        self.bytes(b"target")?;
+                        self.bytes(fs::read_link(raw)?.as_os_str().as_bytes())?;
+                    } else if meta.is_dir() {
+                        self.bytes(b"directory")?;
+                        let mut names = files::names(&file)?;
+                        while let Some(name) = names.pop() {
+                            work.push(Emit::Entry(files::child(&file, &name), name));
+                        }
+                    } else if meta.is_file() {
+                        self.regular(meta.mode() & 0o100 != 0, meta.len())?;
+                        let mut reader = File::open(raw)?.take(meta.len());
+                        let mut count = 0u64;
+                        loop {
+                            let n = reader.read(&mut scratch)?;
+                            if n == 0 { break; }
+                            self.emit(scratch.get(..n).ok_or("读取文件长度异常")?, true)?;
+                            count = count.saturating_add(n as u64);
+                        }
+                        if count != meta.len() { return Err("归档期间文件大小发生变化".into()); }
+                        self.align(count as usize)?;
+                    } else {
+                        return Err("unsupported file type".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    pub fn take_references(&mut self) -> Vec<String> {
+        let mut paths = std::mem::take(&mut self.references.found);
+        paths.sort_unstable();
+        paths
+    }
+}
+
+#[unconfined]
+pub fn digest(path: &[u8]) -> Fallible<(Vec<u8>, u64)> {
+    let mut output = Output::new(None, &[])?;
+    output.dump(path)?;
+    Ok((output.hashes.archive.finish()?, output.hashes.archive.size))
+}

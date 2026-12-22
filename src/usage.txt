@@ -1,0 +1,29 @@
+Usage: guix-daemon [OPTION...]
+Serve Guix store requests and build derivations.
+
+  --listen=SOCKET               Unix socket path or HOST[:PORT], repeatable
+  --system=SYSTEM               system type
+  -c, --cores=N                 CPU cores per build, 0 uses all available cores
+  -M, --max-jobs=N              parallel build limit
+  --timeout=SECONDS             maximum duration of a build
+  --max-silent-time=SECONDS     maximum time without build output
+  --rounds=N                    build each derivation N times
+  --build-users-group=GROUP     group of isolated build accounts
+  --disable-chroot              disable chroot builds
+  --chroot-directory=DIR        extra path in build chroots, repeatable
+  --isolate-host-loopback       isolate host loopback for fixed-output chroot builds
+  --allow-aslr                  tolerate inability to turn off ASLR
+  --impersonate-linux-2.6       report a Linux 2.6 kernel
+  --no-substitutes              disable fetching substitutes
+  --substitute-urls=URLS        space-separated list of substitute providers
+  --discover[=yes|no]           discover local substitute providers
+  --no-offload                  disable distributed builds
+  --cache-failures              remember failed builds
+  --lose-logs                   discard build logs
+  --log-compression=TYPE        gzip, bzip2 or none
+  --disable-deduplication       disable automatic hard linking
+  --gc-keep-outputs[=yes|no]    retain outputs of live derivations
+  --gc-keep-derivations[=yes|no] retain derivations of live outputs
+  --debug                       print diagnostic messages
+  -?, --help                    display this help
+  -V, --version                 display the version

@@ -1,0 +1,194 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use crate::{ffi, files, locks, nar, paths, store::Store, wire::Wire, Fallible};
+
+#[unconfined]
+fn replace_link(source: &[u8], target: &[u8], link: &str, parent: Option<&[u8]>) -> Fallible<()> {
+    let mut index = 0u32;
+    let temp = loop {
+        let path = format!("{link}.{}.{index}", ffi::getpid());
+        match fs::hard_link(OsStr::from_bytes(source), &path) {
+            Ok(()) => break path,
+            Err(error) if error.raw_os_error() == Some(17) => {
+                index = index.checked_add(1).ok_or("去重暂存文件重名")?;
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(2 | 28 | 31)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if let Some(dir) = parent {
+        if let Err(error) = files::mode(dir, 0o755) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+    }
+    let result = fs::rename(&temp, OsStr::from_bytes(target));
+    let _ = fs::remove_file(&temp);
+    if let Some(dir) = parent { files::normalize(dir, true, false)?; }
+    result?;
+    Ok(())
+}
+
+#[derive(Drop)]
+pub struct Links {
+    verified: HashMap<(u64, u64), Vec<u8>>,
+}
+
+impl Links {
+    pub fn new() -> Links { Links { verified: HashMap::new() } }
+
+    #[unconfined]
+    fn share(&mut self, store: &str, path: &[u8], parent: Option<&[u8]>, meta: &fs::Metadata, hash: Vec<u8>) -> Fallible<()> {
+        let source = (meta.dev(), meta.ino());
+        let link = format!("{store}/.links/{}", paths::base32(&hash));
+        let other = loop {
+            match fs::hard_link(OsStr::from_bytes(path), &link) {
+                Ok(()) => {
+                    self.verified.insert(source, hash);
+                    return Ok(());
+                }
+                Err(error) if error.raw_os_error() == Some(17) => {}
+                Err(error) if matches!(error.raw_os_error(), Some(28 | 31)) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            match fs::symlink_metadata(&link) {
+                Ok(meta) => break meta,
+                Err(error) if error.raw_os_error() == Some(2) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let key = (other.dev(), other.ino());
+        if key == source {
+            self.verified.insert(key, hash);
+            return Ok(());
+        }
+        let compatible = other.is_file() && other.len() == meta.len() && other.mode() == meta.mode()
+            && other.uid() == meta.uid() && other.gid() == meta.gid();
+        let clean = compatible && match self.verified.get(&key) {
+            Some(previous) => *previous == hash,
+            None => nar::digest(link.as_bytes())?.0 == hash,
+        };
+        if clean {
+            self.verified.insert(key, hash);
+            replace_link(link.as_bytes(), path, &link, parent)?;
+        } else {
+            eprintln!("去重缓存的内容或元数据不符，使用已校验文件替换 {link}");
+            replace_link(path, link.as_bytes(), &link, None)?;
+            self.verified.insert(source, hash);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn deduplicate(&mut self, store: &str, root: &str, digest: Option<&str>) -> Fallible<()> {
+        let mut pending = vec![(root.as_bytes().to_vec(), None::<Vec<u8>>)];
+        while let Some((path, parent)) = pending.pop() {
+            let meta = fs::symlink_metadata(OsStr::from_bytes(&path))?;
+            if meta.is_dir() {
+                for name in files::names(&path)? {
+                    pending.push((files::child(&path, &name), Some(path.clone())));
+                }
+                continue;
+            }
+            if !meta.is_file() || meta.len() < 8192 || meta.mode() & 0o222 != 0 ||
+                self.verified.contains_key(&(meta.dev(), meta.ino())) { continue; }
+            let hash = match digest {
+                Some(text) if parent.is_none() => paths::unhex(text)?,
+                _ => nar::digest(&path)?.0,
+            };
+            self.share(store, &path, parent.as_deref(), &meta, hash)?;
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    #[unconfined]
+    fn repair_item(&mut self, wire: &mut Wire, path: &str) -> Fallible<()> {
+        self.roots.add(path)?;
+        if self.sound(path, true)? { return Ok(()); }
+        if let Some(producer) = self.producer(path)? {
+            self.build(wire, vec![producer], 1)?;
+        } else if !self.substitute(wire, path, true)? {
+            return Err(format!("cannot repair path `{path}'").into());
+        }
+        if !self.sound(path, true)? { return Err(format!("修复后摘要不符 {path}").into()); }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn optimize(&mut self) -> Fallible<()> {
+        let mut links = Links::new();
+        for path in self.db.strings("SELECT path FROM ValidPaths ORDER BY path", &[])? {
+            self.validate(&path)?;
+            self.roots.add(&path)?;
+            if self.db.valid(&path)? { links.deduplicate(&self.settings.store, &path, None)?; }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn verify(&mut self, wire: &mut Wire, contents: bool, repair: bool) -> Fallible<bool> {
+        if repair && !wire.peer.trusted() { return Err("you are not privileged to repair paths".into()); }
+        let guard = locks::gc(&self.settings.state, locks::EXCLUSIVE)?;
+        let mut missing = HashSet::new();
+        let mut existing = Vec::new();
+        let mut errors = false;
+        for path in self.db.strings("SELECT path FROM ValidPaths ORDER BY path", &[])? {
+            self.validate(&path)?;
+            match fs::symlink_metadata(&path) {
+                Ok(_) => { if contents { existing.push(path); } }
+                Err(error) if error.raw_os_error() == Some(2) => { missing.insert(path); }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut queue: Vec<String> = missing.iter().cloned().collect();
+        while let Some(path) = queue.pop() {
+            if !missing.contains(&path) { continue; }
+            if self.db.referrers(&path)?.iter().any(|other| other != &path) { continue; }
+            for reference in self.db.refs(&path)? {
+                if missing.contains(&reference) { queue.push(reference); }
+            }
+            self.invalidate(&path)?;
+            missing.remove(&path);
+        }
+        drop(guard);
+        for path in existing {
+            if !self.db.valid(&path)? { continue; }
+            let info = self.db.info(&path)?;
+            let (digest, size) = match nar::digest(path.as_bytes()) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    if self.db.valid(&path)? {
+                        wire.log(format!("无法核对 {path}: {}\n", error.message).as_bytes())?;
+                        errors = true;
+                    }
+                    continue;
+                }
+            };
+            let actual = paths::hex(&digest);
+            if actual != info.hash && !info.hash.bytes().all(|b| b == b'0') {
+                wire.log(format!("存储项 {path} 已更改，预期 {}，实际 {actual}\n", info.hash).as_bytes())?;
+                missing.insert(path);
+            } else if info.size != size || actual != info.hash {
+                self.db.run("UPDATE ValidPaths SET hash='sha256:'||?,narSize=? WHERE path=?", &[&actual, &size.to_string(), &path])?;
+            }
+        }
+        for path in missing {
+            if repair {
+                match self.repair_item(wire, &path) {
+                    Ok(()) => {
+                        wire.log(format!("已修复存储项 {path}\n").as_bytes())?;
+                        continue;
+                    }
+                    Err(error) => wire.log(format!("修复 {path} 失败: {}\n", error.message).as_bytes())?,
+                }
+            }
+            errors = true;
+            wire.log(format!("存储项丢失或损坏 {path}\n").as_bytes())?;
+        }
+        Ok(errors)
+    }
+}

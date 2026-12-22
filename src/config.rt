@@ -1,0 +1,316 @@
+use std::collections::BTreeMap;
+use std::env;
+use crate::{Fallible, wire::Wire};
+
+#[derive(Drop, Clone)]
+pub struct Settings {
+    pub state: String,
+    pub store: String,
+    pub db: String,
+    pub log: String,
+    pub listen: Vec<String>,
+    pub debug: bool,
+    pub guix: String,
+    pub system: String,
+    pub group: String,
+    pub sandbox: bool,
+    pub extra_dirs: Vec<String>,
+    pub linux26: bool,
+    pub allow_aslr: bool,
+    pub host_loopback: bool,
+    pub keep_outputs: bool,
+    pub keep_derivations: bool,
+    pub cache_failures: bool,
+    pub deduplicate: bool,
+    pub sync_before_registering: bool,
+    pub keep_log: bool,
+    pub compression: String,
+    pub discover: bool,
+    pub allow_substitutes: bool,
+    pub allow_offload: bool,
+    pub substitutes: bool,
+    pub offload: bool,
+    pub keep_failed: bool,
+    pub keep_going: bool,
+    pub fallback: bool,
+    pub verbosity: u32,
+    pub build_verbosity: u32,
+    pub trace: bool,
+    pub multiplex: bool,
+    pub cores: u32,
+    pub jobs: u32,
+    pub timeout: u64,
+    pub silent: u64,
+    pub max_log: u64,
+    pub repeat: u32,
+    pub poll_seconds: u64,
+    pub options: BTreeMap<String, String>,
+}
+
+fn var(name: &str, default: &str) -> String {
+    env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+#[never_panics]
+pub fn absolute(path: &str) -> Fallible<String> {
+    if !path.starts_with('/') { return Err(format!("需要绝对路径 {path}").into()); }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            _ => parts.push(part),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+fn defaults() -> Fallible<Settings> {
+    let state = absolute(&var("GUIX_STATE_DIRECTORY", env!("STATE")))?;
+    let db = absolute(&var("GUIX_DATABASE_DIRECTORY", &format!("{state}/db")))?;
+    let bin = var("NIX_BIN_DIR", env!("BIN"));
+    let store = absolute(&var("NIX_STORE_DIR", &var("NIX_STORE", env!("STORE"))))?;
+    if store == "/" { return Err("根目录不能作为存储目录".into()); }
+    let mut options = BTreeMap::new();
+    options.insert("substitute-urls".to_string(), env!("URLS").to_string());
+    options.insert("build-use-substitutes".to_string(), "true".to_string());
+    let offload = env!("OFFLOAD") == "yes";
+    Ok(Settings {
+        state, db, store, options,
+        log: absolute(&var("GUIX_LOG_DIRECTORY", env!("LOG")))?,
+        guix: absolute(&var("GUIX", &format!("{bin}/guix")))?,
+        system: env!("SYSTEM").to_string(), group: String::new(),
+        listen: Vec::new(), debug: false, sandbox: true, extra_dirs: Vec::new(),
+        linux26: false, allow_aslr: false, host_loopback: true,
+        keep_outputs: false, keep_derivations: true, cache_failures: false,
+        deduplicate: true, sync_before_registering: false, keep_log: true, compression: "gzip".to_string(),
+        discover: false, allow_substitutes: true, allow_offload: offload,
+        substitutes: true, offload, keep_failed: false, keep_going: false,
+        fallback: false, verbosity: 3, build_verbosity: 0, trace: false,
+        multiplex: false, cores: 0, jobs: 1, timeout: 86400, silent: 3600,
+        max_log: 0, repeat: 0, poll_seconds: 5,
+    })
+}
+
+#[never_panics]
+fn yes(value: &str) -> Fallible<bool> {
+    if value.eq_ignore_ascii_case("yes") { return Ok(true); }
+    if value.eq_ignore_ascii_case("no") { return Ok(false); }
+    Err(format!("无效布尔值 {value}").into())
+}
+
+#[never_panics]
+fn boolean(value: &str) -> Fallible<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("无效布尔值 {value}").into()),
+    }
+}
+
+#[never_panics]
+fn integer(value: &str) -> Fallible<u32> {
+    value.parse().map_err(|_| format!("无效非负整数 {value}").into())
+}
+
+#[never_panics]
+fn large(value: &str) -> Fallible<u64> {
+    value.parse().map_err(|_| format!("无效非负整数 {value}").into())
+}
+
+impl Settings {
+    #[never_panics]
+    pub fn urls(&self) -> Vec<String> {
+        if !self.substitutes { return Vec::new(); }
+        for key in ["untrusted-substitute-urls", "substitute-urls"] {
+            if let Some(value) = self.options.get(key) {
+                if !value.is_empty() {
+                    return value.split_ascii_whitespace().map(|url| url.to_string()).collect();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    #[never_panics]
+    pub fn pack(&self) -> Fallible<String> {
+        let mut result = String::new();
+        for (key, value) in &self.options {
+            if key.contains('=') || key.contains('\n') || value.contains('\n') {
+                return Err("invalid option name/value".into());
+            }
+            result.push_str(&format!("{key}={value}\n"));
+        }
+        Ok(result)
+    }
+
+    #[never_panics]
+    fn apply(&mut self, key: &str, value: &str, trusted: bool) -> Fallible<()> {
+        match key {
+            "build-timeout" => self.timeout = large(value)?,
+            "build-max-silent-time" => self.silent = large(value)?,
+            "build-max-log-size" => self.max_log = large(value)?,
+            "build-max-jobs" => self.jobs = integer(value)?,
+            "build-cores" => self.cores = integer(value)?,
+            "build-repeat" => self.repeat = integer(value)?,
+            "multiplexed-build-output" => self.multiplex = boolean(value)?,
+            _ if !trusted => {
+                self.options.insert(format!("untrusted-{key}"), value.to_string());
+                return Ok(());
+            }
+            "system" => self.system = value.to_string(),
+            "build-poll-interval" => self.poll_seconds = large(value)?,
+            "build-use-chroot" => self.sandbox = boolean(value)?,
+            "build-users-group" => self.group = value.to_string(),
+            "build-extra-chroot-dirs" => self.extra_dirs = value.split_ascii_whitespace().map(|s| s.to_string()).collect(),
+            "build-keep-log" => self.keep_log = boolean(value)?,
+            "build-cache-failure" => self.cache_failures = boolean(value)?,
+            "build-impersonate-linux-26" => self.linux26 = boolean(value)?,
+            "build-fallback" => self.fallback = boolean(value)?,
+            "auto-optimise-store" => self.deduplicate = boolean(value)?,
+            "sync-before-registering" => self.sync_before_registering = boolean(value)?,
+            "gc-keep-derivations" => self.keep_derivations = boolean(value)?,
+            "gc-keep-outputs" => self.keep_outputs = boolean(value)?,
+            "build-use-substitutes" => {
+                self.substitutes = self.allow_substitutes && boolean(value)?;
+                self.options.insert(key.to_string(), self.substitutes.to_string());
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.options.insert(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn read_options(&mut self, wire: &mut Wire) -> Fallible<Option<String>> {
+        let mut name = None;
+        self.keep_failed = wire.flag()? && wire.peer.local;
+        self.keep_going = wire.flag()?;
+        self.apply("build-fallback", &wire.flag()?.to_string(), true)?;
+        self.verbosity = wire.int()?;
+        if wire.minor < 97 {
+            self.apply("build-max-jobs", &wire.int()?.to_string(), true)?;
+            self.apply("build-max-silent-time", &wire.int()?.to_string(), true)?;
+        }
+        if wire.minor >= 2 { self.offload = wire.flag()? && self.allow_offload; }
+        if wire.minor >= 4 {
+            self.build_verbosity = wire.int()?;
+            wire.int()?;
+            self.trace = wire.flag()?;
+        }
+        if wire.minor >= 6 && wire.minor < 97 { self.apply("build-cores", &wire.int()?.to_string(), true)?; }
+        if wire.minor >= 10 { self.apply("build-use-substitutes", &wire.flag()?.to_string(), true)?; }
+        if wire.minor >= 12 {
+            for _ in 0..wire.int()? {
+                let key = wire.text()?;
+                let value = wire.text()?;
+                if key == "user-name" && !wire.peer.local {
+                    name = Some(value);
+                } else {
+                    self.apply(&key, &value, wire.peer.trusted())?;
+                }
+            }
+        }
+        Ok(name)
+    }
+
+    #[never_panics]
+    fn cli(&mut self, key: &str, value: &str) -> Fallible<()> {
+        match key {
+            "--listen" => self.listen.push(value.to_string()),
+            "--system" => self.system = value.to_string(),
+            "--build-users-group" => self.group = value.to_string(),
+            "--disable-chroot" => self.sandbox = false,
+            "--chroot-directory" => self.extra_dirs.push(value.to_string()),
+            "--cores" | "-c" => self.apply("build-cores", value, true)?,
+            "--max-jobs" | "-M" => self.apply("build-max-jobs", value, true)?,
+            "--timeout" => self.apply("build-timeout", value, true)?,
+            "--max-silent-time" => self.apply("build-max-silent-time", value, true)?,
+            "--rounds" => {
+                let repeat = integer(value)?.checked_sub(1).ok_or("构建轮数至少为一")?;
+                self.apply("build-repeat", &repeat.to_string(), true)?;
+            }
+            "--no-substitutes" => {
+                self.allow_substitutes = false;
+                self.apply("build-use-substitutes", "false", true)?;
+            }
+            "--substitute-urls" => self.apply("substitute-urls", value, true)?,
+            "--no-offload" | "--no-build-hook" => {
+                self.allow_offload = false;
+                self.offload = false;
+            }
+            "--debug" => self.debug = true,
+            "--cache-failures" => self.cache_failures = true,
+            "--lose-logs" => self.keep_log = false,
+            "--disable-log-compression" => self.compression = "none".to_string(),
+            "--log-compression" => {
+                if !matches!(value, "gzip" | "none") && !(value == "bzip2" && env!("BZIP2") == "yes") {
+                    return Err(format!("不支持的日志压缩类型 {value}").into());
+                }
+                self.compression = value.to_string();
+            }
+            "--disable-deduplication" | "--disable-store-optimization" => self.deduplicate = false,
+            "--gc-keep-derivations" => self.keep_derivations = yes(value)?,
+            "--gc-keep-outputs" => self.keep_outputs = yes(value)?,
+            "--impersonate-linux-2.6" => self.linux26 = true,
+            "--allow-aslr" => self.allow_aslr = true,
+            "--isolate-host-loopback" => self.host_loopback = false,
+            "--discover" => {
+                self.discover = yes(value)?;
+                self.apply("discover", &self.discover.to_string(), true)?;
+            }
+            _ => return Err(format!("未知选项 {key}").into()),
+        }
+        Ok(())
+    }
+}
+
+#[unconfined]
+pub fn parse() -> Fallible<Option<Settings>> {
+    let mut settings = defaults()?;
+    let mut args = env::try_args().map_err(|_| "命令行参数不是 UTF-8")?.skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("guix-daemon (GNU Guix) {}", env!("VERSION"));
+                return Ok(None);
+            }
+            "--help" | "-?" | "--usage" => {
+                println!("{}", include_str!("usage.txt"));
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let (key, inline) = if let Some((key, value)) = arg.split_once('=') {
+            (key, Some(value))
+        } else if let Some(value) = arg.strip_prefix("-M") {
+            ("-M", if value.is_empty() { None } else { Some(value) })
+        } else if let Some(value) = arg.strip_prefix("-c") {
+            ("-c", if value.is_empty() { None } else { Some(value) })
+        } else {
+            (arg.as_str(), None)
+        };
+        match key {
+            "--gc-keep-outputs" | "--gc-keep-derivations" | "--discover" => settings.cli(key, inline.unwrap_or("yes"))?,
+            "--listen" | "--system" | "--build-users-group" | "--chroot-directory" |
+            "-c" | "--cores" | "-M" | "--max-jobs" | "--timeout" | "--max-silent-time" |
+            "--rounds" | "--substitute-urls" | "--log-compression" => {
+                let value = match inline {
+                    Some(value) => value.to_string(),
+                    None => args.next().ok_or_else(|| format!("{key} 缺少参数"))?,
+                };
+                if value.is_empty() && key != "--substitute-urls" { return Err(format!("{key} 不能为空").into()); }
+                settings.cli(key, &value)?;
+            }
+            _ => {
+                if inline.is_some() { return Err(format!("{key} 不接受参数").into()); }
+                settings.cli(key, "")?;
+            }
+        }
+    }
+    if settings.listen.is_empty() {
+        settings.listen.push(format!("{}/daemon-socket/socket", settings.state));
+    }
+    Ok(Some(settings))
+}

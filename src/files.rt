@@ -1,0 +1,375 @@
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{lchown, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::collections::HashSet;
+use crate::{checked, ffi, locks, paths, Fallible};
+
+pub fn volume(path: &str) -> Fallible<(bool, u64)> {
+    let mut available = 0u64;
+    let mut unit = 0u64;
+    let readonly = checked(ffi::guix_statvfs(path.as_bytes(), &mut available, &mut unit), "查询文件系统")?;
+    Ok((readonly != 0, available.saturating_mul(unit)))
+}
+
+#[never_panics]
+pub fn child(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = parent.to_vec();
+    path.push(b'/');
+    path.extend_from_slice(name);
+    path
+}
+
+#[unconfined]
+pub fn names(path: &[u8]) -> Fallible<Vec<Vec<u8>>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(OsStr::from_bytes(path))? {
+        names.push(entry?.file_name().into_vec());
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+#[unconfined]
+pub fn mode(path: &[u8], mode: u32) -> Fallible<()> {
+    fs::set_permissions(OsStr::from_bytes(path), Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[unconfined]
+pub fn normalize(path: &[u8], executable: bool, link: bool) -> Fallible<()> {
+    if !link { mode(path, if executable { 0o555 } else { 0o444 })?; }
+    checked(ffi::guix_timestamp(path, 1), "设置存储项时间戳")?;
+    Ok(())
+}
+
+#[unconfined]
+pub fn canonicalize(root: &str, uid: Option<u32>, seen: &mut HashSet<(u64, u64)>) -> Fallible<()> {
+    let mut work = vec![root.as_bytes().to_vec()];
+    while let Some(path) = work.pop() {
+        let file = OsStr::from_bytes(&path);
+        let meta = fs::symlink_metadata(file)?;
+        if !meta.is_dir() && !meta.is_file() && !meta.is_symlink() {
+            return Err(format!("file in `{root}' has an unsupported type").into());
+        }
+        if !seen.insert((meta.dev(), meta.ino())) { continue; }
+        if let Some(owner) = uid {
+            if owner != meta.uid() { return Err(format!("invalid ownership on file in `{root}'").into()); }
+        }
+        if meta.uid() != ffi::getuid() || meta.gid() != ffi::getgid() {
+            lchown(file, Some(ffi::getuid()), Some(ffi::getgid()))?;
+        }
+        normalize(&path, meta.is_dir() || meta.mode() & 0o100 != 0, meta.is_symlink())?;
+        if meta.is_dir() {
+            for name in names(&path)? { work.push(child(&path, &name)); }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Drop)]
+pub struct Removed {
+    pub freed: u64,
+    pub shared: u64,
+}
+
+#[unconfined]
+pub fn remove(root: &str) -> Fallible<Removed> {
+    let mut size = Removed { freed: 0, shared: 0 };
+    let mut work = vec![(root.as_bytes().to_vec(), false)];
+    while let Some((path, empty)) = work.pop() {
+        let file = OsStr::from_bytes(&path);
+        if empty {
+            fs::remove_dir(file)?;
+            continue;
+        }
+        let meta = match fs::symlink_metadata(file) {
+            Ok(meta) => meta,
+            Err(error) if error.raw_os_error() == Some(2) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let bytes = meta.blocks().saturating_mul(512);
+        if meta.is_dir() || meta.nlink() == 1 {
+            size.freed = size.freed.saturating_add(bytes);
+        } else if meta.is_file() && meta.nlink() == 2 {
+            size.shared = size.shared.saturating_add(bytes);
+        }
+        if meta.is_dir() {
+            if meta.mode() & 0o700 != 0o700 { mode(&path, 0o700)?; }
+            work.push((path.clone(), true));
+            for name in names(&path)? { work.push((child(&path, &name), false)); }
+        } else {
+            fs::remove_file(file)?;
+        }
+    }
+    Ok(size)
+}
+
+pub struct Stage {
+    pub dir: String,
+    pub item: String,
+}
+
+impl Stage {
+    #[unconfined]
+    pub fn new(store: &str, roots: &mut locks::Roots) -> Fallible<Stage> {
+        let mut entropy = [0u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+        let dir = format!("{store}/tmp-{}-{}", ffi::getpid(), paths::hex(&entropy));
+        roots.add(&dir)?;
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let item = format!("{dir}/item");
+        Ok(Stage { dir, item })
+    }
+}
+
+impl Drop for Stage {
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Err(error) = remove(&self.dir) {
+            eprintln!("清理暂存目录 {} 失败: {}", self.dir, error.message);
+        }
+    }
+}
+
+#[unconfined]
+pub fn create(path: &[u8]) -> Fallible<File> {
+    Ok(OpenOptions::new().create_new(true).write(true).mode(0o600).open(OsStr::from_bytes(path))?)
+}
+
+#[unconfined]
+pub fn write(path: &str, data: &[u8]) -> Fallible<()> {
+    let mut file = create(path.as_bytes())?;
+    file.write_all(data)?;
+    file.close()?;
+    normalize(path.as_bytes(), false, false)
+}
+
+#[unconfined]
+pub fn digest(path: &str, algorithm: &str) -> Fallible<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut hash = paths::Digest::new(algorithm)?;
+    let mut buffer = vec![0u8; 65536];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 { return hash.finish(); }
+        hash.update(buffer.get(..count).ok_or("读取文件长度异常")?);
+    }
+}
+
+#[never_panics]
+fn substitute(bytes: &mut [u8], rewrites: &[(String, String)]) -> Fallible<()> {
+    for (original, temporary) in rewrites {
+        if original.len() != 32 || temporary.len() != 32 { return Err("重写摘要长度不匹配".into()); }
+        let mut cursor = &mut *bytes;
+        while cursor.len() >= 32 {
+            let Some(offset) = cursor.windows(32).position(|window| window == temporary.as_bytes()) else { break };
+            let tail = cursor.get_mut(offset..).ok_or("摘要位置无效")?;
+            if tail.len() < 32 { return Err("摘要跨越文件边界".into()); }
+            let (field, rest) = tail.split_at_mut(32);
+            field.copy_from_slice(original.as_bytes());
+            cursor = rest;
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn copy_rewritten(source: &OsStr, target: &[u8], rewrites: &[(String, String)]) -> Fallible<()> {
+    let mut input = File::open(source)?;
+    let mut output = create(target)?;
+    let mut buf = vec![0u8; 65536];
+    let mut tail = Vec::new();
+    loop {
+        let count = input.read(&mut buf)?;
+        if count == 0 {
+            output.write_all(&tail)?;
+            output.close()?;
+            return Ok(());
+        }
+        tail.extend_from_slice(buf.get(..count).ok_or("读取输出长度异常")?);
+        substitute(&mut tail, rewrites)?;
+        let keep = tail.len().saturating_sub(31);
+        let (ready, overlap) = tail.split_at(keep);
+        output.write_all(ready)?;
+        let next = overlap.to_vec();
+        tail.clear();
+        tail.extend_from_slice(&next);
+    }
+}
+
+#[unconfined]
+pub fn fresh_copy(source: &str, target: &str, rewrites: &[(String, String)]) -> Fallible<()> {
+    use std::os::unix::fs::symlink;
+    let mut work = vec![(source.as_bytes().to_vec(), target.as_bytes().to_vec(), false)];
+    while let Some((from, to, end)) = work.pop() {
+        if end { normalize(&to, true, false)?; continue; }
+        let path = OsStr::from_bytes(&from);
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_dir() {
+            fs::create_dir(OsStr::from_bytes(&to))?;
+            work.push((from.clone(), to.clone(), true));
+            for mut name in names(&from)? {
+                let next = child(&from, &name);
+                substitute(&mut name, rewrites)?;
+                work.push((next, child(&to, &name), false));
+            }
+        } else if meta.is_symlink() {
+            let mut text = fs::read_link(path)?.as_os_str().as_bytes().to_vec();
+            substitute(&mut text, rewrites)?;
+            symlink(OsStr::from_bytes(&text), OsStr::from_bytes(&to))?;
+            normalize(&to, false, true)?;
+        } else if meta.is_file() {
+            copy_rewritten(path, &to, rewrites)?;
+            normalize(&to, meta.mode() & 0o100 != 0, false)?;
+        } else {
+            return Err("不支持的构建输出类型".into());
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn hand_over(root: &str, scratch: &str, owner: u32, peer: ffi::Peer) -> Fallible<()> {
+    if !peer.local || peer.uid == 0 || peer.uid == u32::MAX { return Err("保留目录的接收账户无效".into()); }
+    let group = if peer.gid == 0 || peer.gid == u32::MAX { None } else { Some(peer.gid) };
+    let mut pending = vec![(root.as_bytes().to_vec(), false)];
+    while let Some((path, done)) = pending.pop() {
+        let file = OsStr::from_bytes(&path);
+        let meta = fs::symlink_metadata(file)?;
+        if meta.is_dir() && !done {
+            mode(&path, 0o700 | (meta.mode() & 0o077))?;
+            pending.push((path.clone(), true));
+            for name in names(&path)? { pending.push((child(&path, &name), false)); }
+            continue;
+        }
+        if !meta.is_dir() && meta.nlink() > 1 {
+            if !meta.is_file() || meta.uid() != owner {
+                eprintln!("跳过无法单独移交的硬链接，设备 {}，节点 {}", meta.dev(), meta.ino());
+                continue;
+            }
+            copy_rewritten(file, scratch.as_bytes(), &[])?;
+            fs::rename(scratch, file)?;
+        }
+        if meta.is_file() { mode(&path, 0o600 | (meta.mode() & 0o177))?; }
+        if !meta.is_symlink() && !meta.is_dir() && !meta.is_file() &&
+            !matches!(meta.mode() & 0o170000, 0o010000 | 0o140000) {
+            return Err("无法移交特殊设备".into());
+        }
+        lchown(file, Some(peer.uid), group)?;
+    }
+    Ok(())
+}
+
+struct Writable<'a> {
+    path: &'a str,
+    original: Option<u32>,
+}
+
+impl<'a> Writable<'a> {
+    #[unconfined]
+    fn new(path: &'a str, meta: &fs::Metadata) -> Fallible<Writable<'a>> {
+        let mut original = None;
+        if meta.is_dir() && meta.mode() & 0o200 == 0 && ffi::getuid() != 0 {
+            let before = meta.mode() & 0o7777;
+            mode(path.as_bytes(), before | 0o200)?;
+            original = Some(before);
+        }
+        Ok(Writable { path, original })
+    }
+
+    #[unconfined]
+    fn restore(&mut self) -> Fallible<()> {
+        if let Some(before) = self.original {
+            mode(self.path.as_bytes(), before)?;
+            self.original = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Writable<'_> {
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            eprintln!("恢复目录权限失败 {}: {}", self.path, error.message);
+        }
+    }
+}
+
+pub struct Publication {
+    path: String,
+    previous: Option<String>,
+    committed: bool,
+}
+
+impl Publication {
+    #[unconfined]
+    pub fn begin(from: &str, to: &str) -> Fallible<Publication> {
+        if from == to {
+            return Ok(Publication { path: to.to_string(), previous: None, committed: false });
+        }
+        let mut incoming = Writable::new(from, &fs::symlink_metadata(from)?)?;
+        let previous = match fs::symlink_metadata(to) {
+            Ok(meta) => {
+                let mut old = Writable::new(to, &meta)?;
+                checked(ffi::guix_exchange(from.as_bytes(), to.as_bytes()), "原子交换存储项")?;
+                old.path = from;
+                Some(from.to_string())
+            }
+            Err(error) if error.raw_os_error() == Some(2) => {
+                fs::rename(from, to).map_err(|error| format!("发布存储项 {from} 到 {to} 失败: {error}"))?;
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let change = Publication { path: to.to_string(), previous, committed: false };
+        incoming.path = to;
+        incoming.restore()?;
+        Ok(change)
+    }
+
+    #[unconfined]
+    pub fn commit(mut self) {
+        self.committed = true;
+        if let Some(old) = &self.previous {
+            if let Err(error) = remove(old) {
+                eprintln!("清理已替换存储项失败 {old}: {}", error.message);
+            }
+        }
+    }
+}
+
+impl Drop for Publication {
+    #[unconfined]
+    fn drop(&mut self) {
+        if self.committed { return; }
+        let result = match &self.previous {
+            Some(old) => restore_previous(old, &self.path),
+            None => remove(&self.path).map(|_| ()),
+        };
+        if let Err(error) = result {
+            eprintln!("回滚存储项失败 {}: {}", self.path, error.message);
+        }
+    }
+}
+
+#[unconfined]
+fn restore_previous(old: &str, current: &str) -> Fallible<()> {
+    let mut before = Writable::new(old, &fs::symlink_metadata(old)?)?;
+    let mut after = Writable::new(current, &fs::symlink_metadata(current)?)?;
+    checked(ffi::guix_exchange(old.as_bytes(), current.as_bytes()), "回滚存储项")?;
+    before.path = current;
+    after.path = old;
+    before.restore()?;
+    after.restore()?;
+    remove(old)?;
+    Ok(())
+}
+
+#[unconfined]
+pub fn publish(from: &str, to: &str) -> Fallible<()> {
+    Publication::begin(from, to)?.commit();
+    Ok(())
+}

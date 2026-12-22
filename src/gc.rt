@@ -1,0 +1,382 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::ffi::OsStr;
+use std::io::{BufRead, Read, Write};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
+use crate::{ffi, files, locks, paths, process::Agent, store::Store, wire::Wire, Fallible};
+use crate::locks::{SHARED, EXCLUSIVE};
+
+#[derive(Drop)]
+pub struct Collection {
+    action: u32,
+    paths: Vec<String>,
+    ignore_liveness: bool,
+    limit: u64,
+}
+
+#[total]
+fn permitted(local: bool, ignore: bool, action: u32) -> bool
+    ensures { result ≡ true ↔ (local ≡ true) × (ignore ≡ false) × (action < 4) }
+{
+    local && !ignore && action < 4
+}
+
+impl Wire {
+    #[unconfined]
+    pub fn collection(&mut self) -> Fallible<Collection> {
+        let action = self.int()?;
+        let paths = self.list()?;
+        let ignore_liveness = self.flag()?;
+        let limit = self.long()?;
+        self.int()?;
+        if self.minor >= 5 { self.int()?; self.int()?; }
+        Ok(Collection { action, paths, ignore_liveness, limit })
+    }
+}
+
+#[never_panics]
+fn item(store: &str, target: &[u8]) -> Option<String> {
+    let rest = target.strip_prefix(store.as_bytes())?.strip_prefix(b"/")?;
+    let base = rest.split(|&byte| byte == b'/').next()?;
+    let name = std::str::from_utf8(base).ok()?;
+    if name == "." || name == ".." || name.is_empty() { return None; }
+    Some(format!("{store}/{name}"))
+}
+
+#[never_panics]
+fn normalize(path: &[u8]) -> Fallible<Vec<u8>> {
+    if path.is_empty() || path.contains(&0) { return Err("根链接路径无效".into()); }
+    let mut components = Vec::new();
+    for component in path.split(|&byte| byte == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => { components.pop(); }
+            _ => components.push(component),
+        }
+    }
+    let mut full = Vec::new();
+    for part in components {
+        full.push(b'/');
+        full.extend_from_slice(part);
+    }
+    if full.is_empty() { full.push(b'/'); }
+    Ok(full)
+}
+
+#[unconfined]
+fn resolve(path: &[u8]) -> Fallible<Vec<u8>> {
+    let link = fs::read_link(OsStr::from_bytes(path))?;
+    let target = link.as_os_str().as_bytes();
+    if target.starts_with(b"/") { return normalize(target); }
+    let slash = path.iter().rposition(|&b| b == b'/').ok_or("无效根链接")?;
+    let dir = path.get(..slash).ok_or("无效根目录")?;
+    normalize(&files::child(dir, target))
+}
+
+#[unconfined]
+fn temporary(state: &str, store: &str, roots: &mut HashSet<String>) -> Fallible<Vec<File>> {
+    let mut guards = Vec::new();
+    let current = ffi::getpid().to_string();
+    for entry in fs::read_dir(format!("{state}/temproots"))? {
+        let entry = entry?;
+        if entry.file_name().as_os_str().as_bytes() == current.as_bytes() { continue; }
+        let path = entry.path();
+        let mut file = match fs::OpenOptions::new().read(true).write(true).custom_flags(0o400000).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.raw_os_error() == Some(2) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !file.metadata()?.is_file() { return Err("临时根记录必须是普通文件".into()); }
+        if locks::attempt(&file, EXCLUSIVE)? {
+            let _ = fs::remove_file(&path);
+            file.write_all(b"d")?;
+            continue;
+        }
+        locks::lock(&file, SHARED)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        for bytes in contents.split(|b| *b == 0) {
+            if bytes.is_empty() { continue; }
+            let path = std::str::from_utf8(bytes).map_err(|_| "临时根编码无效")?;
+            if paths::direct(store, path).is_none() { return Err("临时根路径无效".into()); }
+            roots.insert(path.to_string());
+        }
+        guards.push(file);
+    }
+    Ok(guards)
+}
+
+#[total]
+fn needs_sweep(freed: u64, shared: u64, limit: u64) -> bool
+    ensures { result ≡ true ↔ (freed < limit) × (limit ≤ freed + shared) }
+{
+    freed < limit && shared >= limit - freed
+}
+
+#[derive(Drop)]
+struct Budget {
+    freed: u64,
+    shared: u64,
+    swept: bool,
+}
+
+impl Budget {
+    #[unconfined]
+    fn retire(&mut self, store: &str, path: &str, trash: Option<&files::Stage>) -> Fallible<()> {
+        if let Some(dir) = trash {
+            if fs::symlink_metadata(path)?.is_dir() {
+                let base = paths::direct(store, path).ok_or("待清理项不在存储目录")?;
+                let target = format!("{}/{base}", dir.dir);
+                match files::publish(path, &target) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => eprintln!("无法暂存待清理目录 {path}，改为就地删除: {}", error.message),
+                }
+            }
+        }
+        let removed = files::remove(path)?;
+        self.freed = self.freed.saturating_add(removed.freed);
+        self.shared = self.shared.saturating_add(removed.shared);
+        self.swept = false;
+        Ok(())
+    }
+
+    #[unconfined]
+    fn sweep(&mut self, store: &Store) -> Fallible<()> {
+        if !self.swept {
+            let reclaimed = store.unused_links()?;
+            self.freed = self.freed.saturating_add(reclaimed);
+            self.shared = 0;
+            self.swept = true;
+            if store.settings.debug { eprintln!("清理未使用的去重链接，释放 {reclaimed} 字节"); }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn reached(&mut self, store: &Store, limit: u64) -> Fallible<bool> {
+        if needs_sweep(self.freed, self.shared, limit) {
+            self.sweep(store)?;
+        }
+        Ok(self.freed >= limit)
+    }
+}
+
+impl Store {
+    #[unconfined]
+    pub fn indirect(&self, path: &[u8]) -> Fallible<()> {
+        let full = normalize(path)?;
+        let hash = paths::base32(&paths::hash("sha1", &full)?);
+        let dest = format!("{}/gcroots/auto/{hash}", self.settings.state);
+        let temporary = format!("{dest}.{}", ffi::getpid());
+        let _lock = locks::gc(&self.settings.state, SHARED)?;
+        symlink(OsStr::from_bytes(&full), &temporary)?;
+        if let Err(error) = fs::rename(&temporary, dest) {
+            let _ = fs::remove_file(temporary);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn permanent(&mut self) -> Fallible<BTreeMap<Vec<u8>, String>> {
+        let state = &self.settings.state;
+        let store = &self.settings.store;
+        let auto = format!("{state}/gcroots/auto/");
+        let mut pending = vec![format!("{state}/gcroots").into_bytes(), format!("{state}/manifests").into_bytes(),
+            format!("{state}/profiles").into_bytes()];
+        let mut roots = BTreeMap::new();
+        while let Some(path) = pending.pop() {
+            let raw = OsStr::from_bytes(&path);
+            let meta = match fs::symlink_metadata(raw) {
+                Ok(meta) => meta,
+                Err(error) if matches!(error.raw_os_error(), Some(2 | 20)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if meta.is_dir() {
+                for entry in fs::read_dir(raw)? {
+                    pending.push(entry?.path().as_os_str().as_bytes().to_vec());
+                }
+            } else if meta.is_symlink() {
+                let target = resolve(&path)?;
+                if let Some(value) = item(store, &target) {
+                    if self.db.valid(&value)? { roots.insert(path, value); }
+                } else {
+                    match fs::symlink_metadata(OsStr::from_bytes(&target)) {
+                        Ok(meta) if meta.is_symlink() => {
+                            if let Some(value) = item(store, &resolve(&target)?) {
+                                if self.db.valid(&value)? { roots.insert(target, value); }
+                            }
+                        }
+                        Err(error) if error.raw_os_error() == Some(2) && path.starts_with(auto.as_bytes()) => {
+                            let _ = fs::remove_file(raw);
+                        }
+                        Err(error) if !matches!(error.raw_os_error(), Some(2 | 13 | 20)) => return Err(error.into()),
+                        _ => {}
+                    }
+                }
+            } else if meta.is_file() {
+                if let Some(name) = path.split(|&b| b == b'/').last() {
+                    if let Ok(base) = std::str::from_utf8(name) {
+                        let value = format!("{store}/{base}");
+                        if self.db.valid(&value)? { roots.insert(path, value); }
+                    }
+                }
+            }
+        }
+        Ok(roots)
+    }
+
+    #[unconfined]
+    fn busy(&self, roots: &mut HashSet<String>) -> Fallible<()> {
+        let mut agent = Agent::new(&self.settings, &["gc", "--list-busy"])?;
+        drop(agent.send);
+        for line in agent.receive.lines() {
+            if let Some(path) = item(&self.settings.store, line?.as_bytes()) { roots.insert(path); }
+        }
+        if agent.child.wait(true)? != Some(0) { return Err("guix gc --list-busy failed".into()); }
+        Ok(())
+    }
+
+    fn mark(&mut self, roots: &HashSet<String>) -> Fallible<()> {
+        self.db.exec("CREATE TEMP TABLE IF NOT EXISTS Seeds(id INTEGER PRIMARY KEY); CREATE TEMP TABLE IF NOT EXISTS Alive(id INTEGER PRIMARY KEY); DELETE FROM Seeds; DELETE FROM Alive;")?;
+        for path in roots {
+            self.db.run("INSERT OR IGNORE INTO Seeds SELECT id FROM ValidPaths WHERE path=?", &[path])?;
+        }
+        let keep_drvs = if self.settings.keep_derivations { "1" } else { "0" };
+        let keep_outputs = if self.settings.keep_outputs { "1" } else { "0" };
+        self.db.run("WITH RECURSIVE live(id) AS (
+            SELECT id FROM Seeds
+            UNION SELECT r.reference FROM live l JOIN Refs r ON r.referrer=l.id
+            UNION SELECT d.drv FROM live l JOIN ValidPaths v ON v.id=l.id JOIN DerivationOutputs d ON d.path=v.path JOIN ValidPaths p ON p.id=d.drv WHERE ?1='1' AND p.path=v.deriver
+            UNION SELECT v.id FROM live l JOIN DerivationOutputs d ON d.drv=l.id JOIN ValidPaths v ON v.path=d.path WHERE ?2='1')
+            INSERT INTO Alive SELECT id FROM live", &[keep_drvs, keep_outputs])
+    }
+
+    fn deletions(&mut self, paths: Vec<String>) -> Fallible<Vec<String>> {
+        let mut pending = Vec::new();
+        let mut seen = HashSet::new();
+        let mut sorted = Vec::new();
+        for path in paths { pending.push((path, false)); }
+        while let Some((path, visited)) = pending.pop() {
+            if visited {
+                sorted.push(path);
+                continue;
+            }
+            if !seen.insert(path.clone()) { continue; }
+            self.validate(&path)?;
+            if self.db.query("SELECT 1 FROM ValidPaths JOIN Alive USING(id) WHERE path=?", &[&path])?.next()? {
+                return Err(format!("cannot delete path `{path}' since it is still alive").into());
+            }
+            let referrers = self.db.referrers(&path)?;
+            pending.push((path, true));
+            for other in referrers { pending.push((other, false)); }
+        }
+        Ok(sorted)
+    }
+
+    pub fn invalidate(&mut self, path: &str) -> Fallible<()> {
+        self.db.run("DELETE FROM ValidPaths WHERE path=?", &[path])?;
+        self.hashes.remove(path);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn unused_links(&self) -> Fallible<u64> {
+        let mut freed = 0u64;
+        for entry in fs::read_dir(format!("{}/.links", self.settings.store))? {
+            let entry = entry?;
+            if let Ok(meta) = entry.metadata() {
+                if meta.nlink() == 1 && meta.is_file() && fs::remove_file(entry.path()).is_ok() {
+                    freed = freed.saturating_add(meta.blocks().saturating_mul(512));
+                }
+            }
+        }
+        Ok(freed)
+    }
+
+    #[unconfined]
+    pub fn collect(&mut self, wire: &mut Wire, request: Collection) -> Fallible<(Vec<String>, u64)> {
+        if !permitted(wire.peer.local, request.ignore_liveness, request.action) {
+            if !wire.peer.local { return Err("Garbage collection is disabled for remote hosts.".into()); }
+            if request.ignore_liveness { return Err("you are not allowed to ignore liveness".into()); }
+            return Err("invalid garbage collection action".into());
+        }
+        for path in &request.paths { self.validate(path)?; }
+        let guard = locks::gc(&self.settings.state, EXCLUSIVE)?;
+        let mut roots: HashSet<String> = self.permanent()?.into_values().collect();
+        self.busy(&mut roots)?;
+        let guards = temporary(&self.settings.state, &self.settings.store, &mut roots)?;
+        let last_id = self.db.last_path_id()?.to_string();
+        self.mark(&roots)?;
+        if self.settings.debug { eprintln!("垃圾回收完成可达性标记，根路径数 {}，编号上界 {last_id}，操作 {}", roots.len(), request.action); }
+        if request.action == 0 {
+            return Ok((self.db.strings("SELECT path FROM ValidPaths JOIN Alive USING(id) WHERE id<=? ORDER BY path", &[&last_id])?, 0));
+        }
+        if request.action == 1 {
+            return Ok((self.db.strings("SELECT path FROM ValidPaths WHERE id<=? AND id NOT IN Alive ORDER BY path", &[&last_id])?, 0));
+        }
+        let mut deleted = Vec::new();
+        let mut budget = Budget { freed: 0, shared: 0, swept: false };
+        let trash = if request.limit == u64::MAX || request.action == 3 {
+            match self.stage() {
+                Ok(dir) => {
+                    roots.insert(dir.dir.clone());
+                    Some(dir)
+                }
+                Err(error) => {
+                    eprintln!("无法创建回收目录，改为就地删除: {}", error.message);
+                    None
+                }
+            }
+        } else { None };
+        if request.action == 2 && request.limit > 0 {
+            for entry in fs::read_dir(&self.settings.store)? {
+                let file = entry?.path();
+                let Some(path) = file.to_str() else { continue };
+                let Some(base) = paths::direct(&self.settings.store, path) else { continue };
+                if base == ".links" || roots.contains(path) || self.db.valid(path)? { continue; }
+                if path.strip_suffix(".lock").is_some_and(|p| roots.contains(p)) ||
+                   path.strip_suffix(".chroot").is_some_and(|p| roots.contains(p)) { continue; }
+                budget.retire(&self.settings.store, path, trash.as_ref())?;
+                deleted.push(path.to_string());
+                if budget.reached(self, request.limit)? { break; }
+            }
+        }
+        let mut after = String::new();
+        let mut explicit = request.paths;
+        while request.action == 3 || budget.freed < request.limit {
+            let candidates = if request.action == 3 {
+                std::mem::take(&mut explicit)
+            } else {
+                self.db.strings("SELECT path FROM ValidPaths WHERE path>? AND id<=? AND id NOT IN Alive ORDER BY path LIMIT 256", &[&after, &last_id])?
+            };
+            let Some(last) = candidates.last() else { break };
+            after = last.clone();
+            for path in self.deletions(candidates)? {
+                if roots.contains(&path) { return Err(format!("cannot delete path `{path}' since it is still alive").into()); }
+                self.invalidate(&path)?;
+                if fs::symlink_metadata(&path).is_ok() {
+                    budget.retire(&self.settings.store, &path, trash.as_ref())?;
+                    deleted.push(path);
+                }
+                if request.action == 2 && budget.reached(self, request.limit)? { break; }
+            }
+            if request.action == 3 { break; }
+            if self.settings.debug { eprintln!("垃圾回收已移除 {} 个路径，已释放 {} 字节", deleted.len(), budget.freed); }
+        }
+        drop(guards);
+        drop(guard);
+        if let Some(dir) = trash {
+            if self.settings.debug { eprintln!("已释放 GC 锁，清理暂存目录 {}", dir.dir); }
+            for entry in fs::read_dir(&dir.dir)? {
+                let path = entry?.path();
+                budget.retire(&self.settings.store, path.to_str().ok_or("回收目录项编码无效")?, None)?;
+            }
+        }
+        budget.sweep(self)?;
+        deleted.sort_unstable();
+        let freed = budget.freed;
+        if self.settings.debug { eprintln!("垃圾回收删除 {} 个路径，释放 {freed} 字节", deleted.len()); }
+        Ok((deleted, freed))
+    }
+}

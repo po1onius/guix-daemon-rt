@@ -1,0 +1,282 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{chown, symlink, MetadataExt};
+use crate::config::Settings;
+use crate::db::{Database, Info};
+use crate::files::{Publication, Stage};
+use crate::locks::{self, EXCLUSIVE, SHARED};
+use crate::{checked, ffi, files, nar, paths, Fallible};
+
+#[derive(Drop)]
+pub enum Address {
+    Text(Vec<String>),
+    Fixed(String, bool),
+}
+
+#[derive(Drop)]
+pub enum Payload {
+    Inline(Vec<u8>),
+    Staged(Stage),
+}
+
+#[derive(Drop)]
+pub struct Upload {
+    pub name: String,
+    pub payload: Payload,
+    pub hashes: nar::Hashes,
+    pub address: Address,
+}
+
+#[derive(Drop)]
+pub struct Store {
+    pub settings: Settings,
+    pub db: Database,
+    pub roots: locks::Roots,
+    pub hashes: BTreeMap<String, String>,
+    schema_lock: File,
+    pub auth: Option<crate::process::Agent>,
+    pub query: Option<crate::process::Agent>,
+    pub fetch: Option<crate::process::Agent>,
+    pub hook: Option<crate::process::Agent>,
+}
+
+#[unconfined]
+fn database(dir: &str, reserve: bool) -> Fallible<(File, Database)> {
+    fs::create_dir_all(dir)?;
+    let reserved = format!("{dir}/reserved");
+    if reserve {
+        if let Ok(file) = locks::open(&reserved, true) {
+            if file.metadata()?.len() != 8388608 {
+                ffi::guix_reserve(file.as_raw_fd(), 8388608);
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&reserved);
+    }
+    let schema = format!("{dir}/schema");
+    let file = locks::acquire(&format!("{dir}/big-lock"), SHARED)?;
+    let _creation = if fs::exists(&schema)? { None } else { Some(locks::acquire(&format!("{dir}/schema.lock"), EXCLUSIVE)?) };
+    let db = if fs::exists(&schema)? {
+        let version = fs::read_to_string(&schema)?;
+        if version.trim() != "7" {
+            return Err(format!("不支持的存储数据库版本 {version}").into());
+        }
+        Database::open(dir, false)?
+    } else {
+        let new = Database::open(dir, true)?;
+        let temporary = format!("{schema}.{}", ffi::getpid());
+        fs::write(&temporary, "7")?;
+        fs::rename(temporary, schema)?;
+        new
+    };
+    Ok((file, db))
+}
+
+#[unconfined]
+pub fn profile(state: &str, uid: u32, requested: &str) -> Fallible<()> {
+    let mut buffer = [0u8; 1024];
+    let mut owner = uid;
+    let len = ffi::guix_user(uid, requested.as_bytes(), &mut owner, &mut buffer);
+    if len <= 0 { return Ok(()); }
+    let bytes = buffer.get(..len.cast_unsigned() as usize).ok_or("用户名过长")?;
+    let name = std::str::from_utf8(bytes).map_err(|_| "用户名编码无效")?;
+    if name.contains('/') || name == "." || name == ".." { return Err("用户名无效".into()); }
+    let path = format!("{state}/profiles/per-user/{name}");
+    match fs::create_dir(&path) {
+        Ok(()) => {
+            files::mode(path.as_bytes(), 0o755)?;
+            if owner != ffi::getuid() {
+                if let Err(error) = chown(&path, Some(owner), None) {
+                    let _ = fs::remove_dir(&path);
+                    eprintln!("无法修改用户配置目录 {path} 的所有者: {error}");
+                }
+            }
+        }
+        Err(error) if error.raw_os_error() == Some(17) => {}
+        Err(error) if owner == ffi::getuid() && matches!(error.raw_os_error(), Some(13 | 30)) => {
+            eprintln!("服务账户无法创建自己的配置目录 {path}，仍可处理存储请求: {error}");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub fn group(name: &str) -> Fallible<(u32, Vec<u32>)> {
+    let mut gid = 0;
+    let mut uids = vec![0u32; 4096];
+    let n = checked(ffi::guix_group(name.as_bytes(), &mut gid, &mut uids), "查询构建用户组")?;
+    uids.truncate(n.cast_unsigned() as usize);
+    Ok((gid, uids))
+}
+
+#[unconfined]
+fn initialize(settings: &Settings) -> Fallible<()> {
+    let state = &settings.state;
+    let store = &settings.store;
+    fs::create_dir_all(store)?;
+    crate::isolation::writable(store)?;
+    if std::env::var("NIX_IGNORE_SYMLINK_STORE").ok().as_deref() != Some("1") {
+        let real = fs::canonicalize(store)?;
+        if real.to_str() != Some(store.as_str()) {
+            return Err(format!("存储目录不能包含符号链接 {store}").into());
+        }
+    }
+    let per_user = format!("{state}/profiles/per-user");
+    fs::create_dir_all(&per_user)?;
+    fs::create_dir_all(format!("{state}/temproots"))?;
+    fs::create_dir_all(format!("{state}/gcroots/auto"))?;
+    let profiles = format!("{state}/gcroots/profiles");
+    if let Err(error) = symlink(format!("{state}/profiles"), profiles) {
+        if error.raw_os_error() != Some(17) { return Err(error.into()); }
+    }
+    fs::create_dir_all(format!("{store}/.links"))?;
+    if ffi::getuid() == 0 && !settings.group.is_empty() {
+        let (gid, _) = group(&settings.group)?;
+        if fs::metadata(&per_user)?.mode() & 0o7777 != 0o755 { files::mode(per_user.as_bytes(), 0o755)?; }
+        let meta = fs::metadata(store)?;
+        if meta.uid() != 0 || meta.gid() != gid || meta.mode() & 0o7777 != 0o1775 {
+            chown(store, Some(0), Some(gid))?;
+            files::mode(store.as_bytes(), 0o1775)?;
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    #[unconfined]
+    pub fn open(settings: &Settings, peer: ffi::Peer, reserve: bool) -> Fallible<Store> {
+        initialize(settings)?;
+        let (schema_lock, db) = database(&settings.db, reserve)?;
+        let roots = locks::Roots::new(&settings.state)?;
+        if peer.local { profile(&settings.state, peer.uid, "")?; }
+        if settings.debug { eprintln!("已打开数据库 {}/db.sqlite，模式版本 7", settings.db); }
+        Ok(Store { settings: settings.clone(), db, roots, hashes: BTreeMap::new(), schema_lock, auth: None, query: None, fetch: None, hook: None })
+    }
+
+    #[never_panics]
+    pub fn validate(&self, path: &str) -> Fallible<()> {
+        paths::validate(&self.settings.store, path)
+    }
+
+    #[never_panics]
+    pub fn direct(&self, path: &str) -> Fallible<()> {
+        if paths::direct(&self.settings.store, path).is_none() {
+            return Err(format!("path `{path}' is not in the store").into());
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn stage(&mut self) -> Fallible<Stage> {
+        Stage::new(&self.settings.store, &mut self.roots)
+    }
+
+    #[unconfined]
+    fn register_all(&mut self, infos: &[Info]) -> Fallible<()> {
+        let mut replaced = Vec::new();
+        for info in infos {
+            if self.db.valid(&info.path)? {
+                self.db.run("DELETE FROM Refs WHERE referrer=(SELECT id FROM ValidPaths WHERE path=?)", &[&info.path])?;
+                self.db.run("DELETE FROM DerivationOutputs WHERE drv=(SELECT id FROM ValidPaths WHERE path=?)", &[&info.path])?;
+                replaced.push(&info.path);
+            }
+            self.db.insert(info)?;
+        }
+        for info in infos { self.db.link(info)?; }
+        for path in replaced {
+            if self.db.query("WITH RECURSIVE deps(id) AS (
+                SELECT reference FROM Refs WHERE referrer=(SELECT id FROM ValidPaths WHERE path=?1) AND reference!=referrer
+                UNION SELECT r.reference FROM deps d JOIN Refs r ON r.referrer=d.id)
+                SELECT 1 FROM deps JOIN ValidPaths USING(id) WHERE path=?1", &[path])?.next()? {
+                return Err(format!("cycle in references of `{path}'").into());
+            }
+        }
+        for info in infos {
+            if info.path.ends_with(".drv") { self.register_drv(&info.path)?; }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn register(&mut self, infos: &[Info], changes: Vec<Publication>) -> Fallible<()> {
+        if infos.len() != changes.len() { return Err("存储项与发布记录数量不符".into()); }
+        crate::db::check_outputs(infos)?;
+        if self.settings.sync_before_registering {
+            let directory = File::open(&self.settings.store)?;
+            let rc = std::os::linux::syncfs(directory.as_raw_fd().cast_unsigned());
+            if rc < 0 { return Err(format!("登记前同步存储文件系统失败，错误码 {rc}").into()); }
+        }
+        let guard = locks::gc(&self.settings.state, SHARED)?;
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let result = self.register_all(infos).and_then(|_| self.db.exec("COMMIT"));
+        if let Err(error) = result {
+            let _ = self.db.exec("ROLLBACK");
+            for info in infos { self.hashes.remove(&info.path); }
+            if self.settings.debug { eprintln!("回滚 {} 个存储项: {}", infos.len(), error.message); }
+            return Err(error);
+        }
+        drop(guard);
+        for change in changes { change.commit(); }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn install(&mut self, stage: Stage, info: Info, repair: bool) -> Fallible<String> {
+        let path = info.path.clone();
+        self.validate(&path)?;
+        self.roots.add(&path)?;
+        if !repair && self.db.valid(&path)? { return Ok(path); }
+        let lock = locks::output(&path)?;
+        self.install_locked(stage, info, repair, lock)
+    }
+
+    #[unconfined]
+    pub fn install_locked(&mut self, stage: Stage, info: Info, repair: bool, lock: locks::OutputLock) -> Fallible<String> {
+        let path = info.path.clone();
+        if !lock.holds(&path) { return Err("输出锁与登记路径不一致".into()); }
+        if !repair && self.db.valid(&path)? { return Ok(path); }
+        if self.settings.debug { eprintln!("登记存储项 {path}，归档大小 {} 字节", info.size); }
+        if self.settings.deduplicate {
+            crate::maintenance::Links::new().deduplicate(&self.settings.store, &stage.item, Some(&info.hash))?;
+        }
+        let change = Publication::begin(&stage.item, &path)?;
+        self.register(&[info], vec![change])?;
+        Ok(path)
+    }
+
+    #[unconfined]
+    pub fn add(&mut self, upload: Upload) -> Fallible<String> {
+        let Upload { name, payload, hashes, address } = upload;
+        let digest = paths::hex(&hashes.content()?);
+        let (path, references) = match address {
+            Address::Text(references) => {
+                for reference in &references { self.validate(reference)?; }
+                (paths::text(&self.settings.store, &name, &digest, &references)?, references)
+            }
+            Address::Fixed(algorithm, recursive) => {
+                if !recursive {
+                    if let Payload::Staged(stage) = &payload {
+                        if !fs::symlink_metadata(&stage.item)?.is_file() { return Err("regular file expected".into()); }
+                    }
+                }
+                (paths::fixed(&self.settings.store, recursive, &algorithm, &digest, &name)?, Vec::new())
+            }
+        };
+        let stage = match payload {
+            Payload::Inline(bytes) => {
+                self.roots.add(&path)?;
+                if self.db.valid(&path)? { return Ok(path); }
+                let stage = self.stage()?;
+                files::write(&stage.item, &bytes)?;
+                stage
+            }
+            Payload::Staged(stage) => stage,
+        };
+        let info = Info {
+            path, hash: paths::hex(&hashes.archive.finish()?), size: hashes.archive.size,
+            references, deriver: String::new(), time: 0,
+        };
+        self.install(stage, info, false)
+    }
+}

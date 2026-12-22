@@ -1,0 +1,139 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::IntoRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::Instant;
+use crate::{checked, config::Settings, ffi, wire::Wire, Failure, Fallible};
+
+struct Compressed {
+    id: u32,
+    open: bool,
+}
+
+impl Compressed {
+    fn close(&mut self) -> Fallible<()> {
+        if self.open {
+            self.open = false;
+            checked(ffi::guix_compress_close(self.id), "关闭压缩日志")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Compressed {
+    fn drop(&mut self) { let _ = self.close(); }
+}
+
+#[derive(Drop)]
+enum Sink {
+    Discard,
+    File(File),
+    Compressed(Compressed),
+}
+
+#[derive(Drop)]
+pub struct Log {
+    pub path: String,
+    pub watch: Watch,
+    bytes: u64,
+    sink: Sink,
+}
+
+#[unconfined]
+fn create(settings: &Settings, drv: &str) -> Fallible<(String, Sink)> {
+    if !settings.keep_log { return Ok((String::new(), Sink::Discard)); }
+    let (_, name) = drv.rsplit_once('/').ok_or("无效派生路径")?;
+    let head = name.get(..2).ok_or("派生路径过短")?;
+    let tail = name.get(2..).ok_or("派生路径过短")?;
+    let dir = format!("{}/drvs/{head}", settings.log);
+    fs::create_dir_all(&dir)?;
+    let suffix = match settings.compression.as_str() {
+        "gzip" => ".gz",
+        "bzip2" => ".bz2",
+        _ => "",
+    };
+    let path = format!("{dir}/{tail}{suffix}");
+    let file = OpenOptions::new().write(true).create(true).truncate(true).custom_flags(0o400000).open(&path)?;
+    if suffix.is_empty() { return Ok((path, Sink::File(file))); }
+    let id = checked(ffi::guix_compress_open(file.into_raw_fd(), suffix == ".gz"), "创建压缩日志")?;
+    Ok((path, Sink::Compressed(Compressed { id: id.cast_unsigned(), open: true })))
+}
+
+#[derive(Drop)]
+pub struct Watch {
+    start: Instant,
+    last: Instant,
+}
+
+impl Watch {
+    #[unconfined]
+    pub fn new() -> Watch {
+        let start = Instant::now();
+        Watch { start, last: start }
+    }
+
+    #[unconfined]
+    pub fn touch(&mut self) { self.last = Instant::now(); }
+
+    #[unconfined]
+    pub fn check_time(&self, settings: &Settings) -> Fallible<()> {
+        if settings.timeout != 0 && self.start.elapsed().as_secs() >= settings.timeout {
+            return Err(timeout("build timed out"));
+        }
+        if settings.silent != 0 && self.last.elapsed().as_secs() >= settings.silent {
+            return Err(timeout("build timed out due to inactivity"));
+        }
+        Ok(())
+    }
+}
+
+impl Log {
+    #[unconfined]
+    pub fn open(settings: &Settings, drv: &str) -> Fallible<Log> {
+        let (path, sink) = create(settings, drv)?;
+        Ok(Log { path, sink, bytes: 0, watch: Watch::new() })
+    }
+
+    #[unconfined]
+    pub fn forward(&mut self, settings: &Settings, pid: i32, data: &[u8], wire: &mut Wire) -> Fallible<()> {
+        self.watch.touch();
+        if !settings.multiplex { return wire.log(data); }
+        let mut message = format!("@ build-log {pid} {}\n", data.len()).into_bytes();
+        message.extend_from_slice(data);
+        wire.log(&message)
+    }
+
+    #[unconfined]
+    pub fn append(&mut self, settings: &Settings, pid: i32, data: &[u8], wire: &mut Wire) -> Fallible<()> {
+        self.bytes = self.bytes.saturating_add(data.len() as u64);
+        if settings.max_log != 0 && self.bytes > settings.max_log {
+            return Err(timeout("maximum log size exceeded"));
+        }
+        if settings.verbosity >= settings.build_verbosity {
+            self.forward(settings, pid, data, wire)?;
+        } else {
+            self.watch.touch();
+        }
+        match &mut self.sink {
+            Sink::Discard => {}
+            Sink::File(file) => file.write_all(data)?,
+            Sink::Compressed(stream) => { checked(ffi::guix_compress_write(stream.id, data), "压缩日志")?; }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn close(&mut self) -> Fallible<()> {
+        match &mut self.sink {
+            Sink::Discard => {}
+            Sink::File(file) => file.flush()?,
+            Sink::Compressed(stream) => stream.close()?,
+        }
+        Ok(())
+    }
+}
+
+#[never_panics]
+fn timeout(reason: &str) -> Failure {
+    Failure { status: 101, message: reason.to_string() }
+}

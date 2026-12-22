@@ -1,0 +1,316 @@
+use crate::config::Settings;
+use crate::db::Info;
+use crate::store::{Address, Payload, Upload};
+use std::io::Read;
+use crate::store::Store;
+use crate::wire::{Wire, LAST};
+use crate::{locks, nar, paths, store, Fallible};
+
+#[derive(Drop)]
+pub enum Request {
+    Valid(String),
+    Has(String),
+    Query(Vec<String>, bool, bool),
+    Ensure(String),
+    Build(Vec<String>, u32),
+    Hash(String),
+    References(String),
+    Referrers(String),
+    Add(Upload),
+    Rejected(String),
+    TempRoot(String),
+    Indirect(Vec<u8>),
+    Sync,
+    Roots,
+    Collect(crate::gc::Collection),
+    Deriver(String),
+    Export(String, bool),
+    Import,
+    Configure(Settings, Option<String>),
+    Outputs(String),
+    All,
+    Failed,
+    Clear(Vec<String>),
+    Info(String),
+    OutputNames(String),
+    Lookup(String),
+    ValidSet(Vec<String>),
+    Derivers(String),
+    Optimize,
+    Verify(bool, bool),
+    Builders,
+    Urls,
+}
+
+#[derive(Drop)]
+pub enum Reply {
+    Done,
+    Roots(std::collections::BTreeMap<Vec<u8>, String>),
+    Collection(Vec<String>, u64),
+    Substitutes(Vec<crate::substitute::Substitute>, bool),
+    Bool(bool),
+    Text(String),
+    Strings(Vec<String>),
+    Info(Info),
+}
+
+impl Wire {
+    #[unconfined]
+    pub fn list(&mut self) -> Fallible<Vec<String>> {
+        let mut paths = Vec::new();
+        for _ in 0..self.int()? { paths.push(self.text()?); }
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    #[unconfined]
+    pub fn strings(&mut self, values: &[String]) -> Fallible<()> {
+        self.number(values.len() as u64)?;
+        for value in values { self.string(value)?; }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn archive(&mut self, store: &mut Store) -> Fallible<Request> {
+        let name = self.text()?;
+        let fixed = self.flag()?;
+        let recursive = self.flag()? || !fixed;
+        let selector = self.text()?;
+        let algorithm = if fixed { selector } else { "sha256".to_string() };
+        let stage = store.stage()?;
+        let known = paths::algorithm_id(&algorithm).is_some();
+        let hash = if known { algorithm.as_str() } else { "sha256" };
+        let mut input = nar::Input::new(nar::Source::Socket(self), hash, !recursive)?;
+        input.restore(&stage.item)?;
+        if !known { return Ok(Request::Rejected(format!("unknown hash algorithm '{algorithm}'"))); }
+        Ok(Request::Add(Upload {
+            name, payload: Payload::Staged(stage), hashes: input.hashes,
+            address: Address::Fixed(algorithm, recursive),
+        }))
+    }
+
+    #[unconfined]
+    fn text_item(&mut self, store: &mut Store) -> Fallible<Request> {
+        let name = self.text()?;
+        let size = self.int()? as usize;
+        let mut out = nar::Output::checking(None, &[], "sha256", true)?;
+        let payload = if size <= 65536 {
+            let mut bytes = vec![0u8; size];
+            self.input.read_exact(&mut bytes)?;
+            out.memory(&bytes)?;
+            Payload::Inline(bytes)
+        } else {
+            let stage = store.stage()?;
+            out.spool(&stage.item, self, size)?;
+            Payload::Staged(stage)
+        };
+        self.align(size)?;
+        let references = self.list()?;
+        Ok(Request::Add(Upload {
+            name, payload, hashes: out.hashes, address: Address::Text(references),
+        }))
+    }
+
+    #[unconfined]
+    pub fn request(&mut self, store: &mut Store, op: u32) -> Fallible<Request> {
+        use Request::*;
+        Ok(match op {
+            1 => Valid(self.text()?),
+            3 => Has(self.text()?),
+            9 => Build(self.list()?, if self.minor >= 15 { self.int()? } else { 0 }),
+            10 => Ensure(self.text()?),
+            21 => Query(vec![self.text()?], true, true),
+            30 => Query(self.list()?, true, false),
+            32 => Query(self.list()?, false, false),
+            4 => Hash(self.text()?),
+            5 => References(self.text()?),
+            6 => Referrers(self.text()?),
+            7 => self.archive(store)?,
+            8 => self.text_item(store)?,
+            11 => TempRoot(self.text()?),
+            12 => Indirect(self.bytes(4096)?),
+            13 => Sync,
+            14 => Roots,
+            20 => Collect(self.collection()?),
+            16 => Export(self.text()?, self.flag()?),
+            27 => Import,
+            18 => Deriver(self.text()?),
+            19 => {
+                let mut next = store.settings.clone();
+                let user = next.read_options(self)?;
+                Configure(next, user)
+            }
+            22 => Outputs(self.text()?),
+            23 => All,
+            24 => Failed,
+            25 => Clear(self.list()?),
+            26 => Info(self.text()?),
+            28 => OutputNames(self.text()?),
+            29 => Lookup(self.text()?),
+            31 => ValidSet(self.list()?),
+            33 => Derivers(self.text()?),
+            34 => Optimize,
+            35 => Verify(self.flag()?, self.flag()?),
+            80 => Builders,
+            81 => Urls,
+            _ => return Err(format!("invalid operation {op}").into()),
+        })
+    }
+
+    #[unconfined]
+    pub fn reply(&mut self, reply: Reply) -> Fallible<()> {
+        self.number(LAST)?;
+        match reply {
+            Reply::Done => {}
+            Reply::Roots(roots) => {
+                self.number(roots.len() as u64)?;
+                for (key, value) in roots { self.put(&key)?; self.string(&value)?; }
+            }
+            Reply::Collection(paths, size) => {
+                self.strings(&paths)?;
+                self.number(size)?;
+                self.number(0)?;
+            }
+            Reply::Substitutes(items, single) => {
+                self.number(items.len() as u64)?;
+                for item in items {
+                    if !single { self.string(&item.path)?; }
+                    self.string(&item.deriver)?;
+                    self.strings(&item.references)?;
+                    self.number(item.download)?;
+                    if !single || self.minor >= 7 { self.number(item.size)?; }
+                }
+            }
+            Reply::Bool(b) => self.number(if b { 1 } else { 0 })?,
+            Reply::Text(text) => self.string(&text)?,
+            Reply::Strings(values) => self.strings(&values)?,
+            Reply::Info(info) => {
+                self.string(&info.deriver)?;
+                self.string(&info.hash)?;
+                self.strings(&info.references)?;
+                self.number(info.time)?;
+                self.number(info.size)?;
+            }
+        }
+        self.flush()
+    }
+}
+
+impl Store {
+    #[unconfined]
+    pub fn execute(&mut self, request: Request, wire: &mut Wire) -> Fallible<Reply> {
+        use Request::*;
+        match request {
+            Has(path) => Ok(Reply::Bool(!self.substitutes(wire, &[path], false)?.is_empty())),
+            Query(paths, details, single) => {
+                let items = self.substitutes(wire, &paths, details)?;
+                if details {
+                    Ok(Reply::Substitutes(items, single))
+                } else {
+                    Ok(Reply::Strings(items.into_iter().map(|item| item.path).collect()))
+                }
+            }
+            Build(paths, mode) => { self.build(wire, paths, mode)?; Ok(Reply::Bool(true)) }
+            Ensure(path) => {
+                if !self.substitute(wire, &path, false)? {
+                    return Err(format!("path `{path}' does not exist and cannot be created").into());
+                }
+                Ok(Reply::Bool(true))
+            }
+            Valid(path) => {
+                self.direct(&path)?;
+                Ok(Reply::Bool(self.validate(&path).is_ok() && self.db.valid(&path)?))
+            }
+            ValidSet(paths) => {
+                let mut valid = Vec::new();
+                for path in paths {
+                    self.direct(&path)?;
+                    if self.validate(&path).is_ok() && self.db.valid(&path)? { valid.push(path); }
+                }
+                Ok(Reply::Strings(valid))
+            }
+            Hash(path) => {
+                self.validate(&path)?;
+                Ok(Reply::Text(self.db.info(&path)?.hash))
+            }
+            Deriver(path) => {
+                self.validate(&path)?;
+                Ok(Reply::Text(self.db.info(&path)?.deriver))
+            }
+            Info(path) => {
+                self.validate(&path)?;
+                Ok(Reply::Info(self.db.info(&path)?))
+            }
+            Lookup(hash) => Ok(Reply::Text(self.db.lookup(&self.settings.store, &hash)?)),
+            References(path) => {
+                self.validate(&path)?;
+                self.db.require(&path)?;
+                Ok(Reply::Strings(self.db.refs(&path)?))
+            }
+            Referrers(path) => {
+                self.direct(&path)?;
+                Ok(Reply::Strings(self.db.referrers(&path)?))
+            }
+            Derivers(path) => {
+                self.direct(&path)?;
+                Ok(Reply::Strings(self.db.derivers(&path)?))
+            }
+            Outputs(path) => {
+                self.validate(&path)?;
+                self.db.require(&path)?;
+                Ok(Reply::Strings(self.db.outputs(&path)?))
+            }
+            OutputNames(path) => {
+                self.validate(&path)?;
+                self.db.require(&path)?;
+                Ok(Reply::Strings(self.db.strings("SELECT id FROM DerivationOutputs WHERE drv=(SELECT id FROM ValidPaths WHERE path=?) ORDER BY id", &[&path])?))
+            }
+            All => Ok(Reply::Strings(self.db.strings("SELECT path FROM ValidPaths ORDER BY path", &[])?)),
+            Failed => Ok(Reply::Strings(self.db.strings("SELECT path FROM FailedPaths ORDER BY path", &[])?)),
+            Clear(paths) => {
+                self.db.clear_failed(&paths)?;
+                Ok(Reply::Bool(true))
+            }
+            TempRoot(path) => {
+                self.direct(&path)?;
+                self.roots.add(&path)?;
+                Ok(Reply::Bool(true))
+            }
+            Indirect(path) => {
+                self.indirect(&path)?;
+                Ok(Reply::Bool(true))
+            }
+            Roots => Ok(Reply::Roots(self.permanent()?)),
+            Collect(request) => {
+                let (paths, bytes) = self.collect(wire, request)?;
+                Ok(Reply::Collection(paths, bytes))
+            }
+            Sync => {
+                locks::gc(&self.settings.state, locks::SHARED)?;
+                Ok(Reply::Bool(true))
+            }
+            Configure(settings, user) => {
+                if let Some(name) = user { store::profile(&settings.state, wire.peer.uid, &name)?; }
+                if self.settings.options != settings.options {
+                    self.query = None;
+                    self.fetch = None;
+                }
+                if self.settings.trace != settings.trace || self.settings.timeout != settings.timeout ||
+                    self.settings.silent != settings.silent || !settings.offload {
+                    self.hook = None;
+                }
+                self.settings = settings;
+                Ok(Reply::Done)
+            }
+            Optimize => { self.optimize()?; Ok(Reply::Bool(true)) }
+            Verify(contents, repair) => Ok(Reply::Bool(self.verify(wire, contents, repair)?)),
+            Builders => Ok(Reply::Strings(vec!["download".to_string(), "git-download".to_string()])),
+            Urls => Ok(Reply::Strings(self.settings.urls())),
+            Add(upload) => Ok(Reply::Text(self.add(upload)?)),
+            Rejected(message) => Err(message.into()),
+            Export(path, sign) => { self.export(wire, &path, sign)?; Ok(Reply::Bool(true)) }
+            Import => Ok(Reply::Strings(self.import(wire)?)),
+        }
+    }
+}

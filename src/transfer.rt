@@ -1,0 +1,156 @@
+use std::fs;
+use std::io::{BufRead, Cursor, Read};
+use std::os::unix::fs::MetadataExt;
+use crate::db::Info;
+use crate::nar::{Input, Output, Source};
+use crate::process::Agent;
+use crate::store::Store;
+use crate::{files, paths, wire::Wire, Fallible};
+
+const MAGIC: u64 = 0x4558494e;
+
+impl Agent {
+    #[unconfined]
+    fn auth_field(&mut self, separator: u8) -> Fallible<usize> {
+        let mut field = Vec::new();
+        self.receive.by_ref().take(24).read_until(separator, &mut field)?;
+        if field.pop() != Some(separator) { return Err("invalid reply from guix authenticate".into()); }
+        std::str::from_utf8(&field).map_err(|_| "invalid authentication response")?.parse()
+            .map_err(|_| "invalid number from guix authenticate".into())
+    }
+
+    #[unconfined]
+    fn auth_reply(&mut self, command: &[u8]) -> Fallible<Vec<u8>> {
+        self.write(command)?;
+        let code = self.auth_field(b' ')?;
+        let len = self.auth_field(b':')?;
+        if len > 16_777_216 { return Err("authentication reply too long".into()); }
+        let mut reply = vec![0u8; len];
+        self.receive.read_exact(&mut reply)?;
+        if code != 0 {
+            let message: String = reply.into_iter().map(|b| b as char).collect();
+            return Err(message.into());
+        }
+        Ok(reply)
+    }
+}
+
+impl Store {
+    #[unconfined]
+    fn authenticate(&mut self, command: &[u8]) -> Fallible<Vec<u8>> {
+        let mut agent = match self.auth.take() {
+            Some(agent) => agent,
+            None => Agent::new(&self.settings, &["authenticate"])?,
+        };
+        let result = agent.auth_reply(command)?;
+        self.auth = Some(agent);
+        Ok(result)
+    }
+
+    #[unconfined]
+    fn sign(&mut self, digest: &str) -> Fallible<Vec<u8>> {
+        let dir = std::env::var("GUIX_CONFIGURATION_DIRECTORY").unwrap_or_else(|_| env!("CONFIG").to_string());
+        let key = format!("{dir}/signing-key.sec");
+        let meta = fs::symlink_metadata(&key)?;
+        if !meta.is_file() || meta.mode() & 0o077 != 0 {
+            return Err(format!("file `{key}' should be secret (inaccessible to everybody else)!").into());
+        }
+        self.authenticate(format!("sign {}:{key} {}:{digest}", key.len(), digest.len()).as_bytes())
+    }
+
+    #[unconfined]
+    fn verify_signature(&mut self, signature: &[u8], digest: &str) -> Fallible<()> {
+        let mut command = format!("verify {}:", signature.len()).into_bytes();
+        command.extend_from_slice(signature);
+        let verified = self.authenticate(&command)?;
+        if verified.as_slice() != digest.as_bytes() {
+            return Err("signed hash doesn't match actual contents of imported archive; archive could be corrupt".into());
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn export(&mut self, wire: &mut Wire, path: &str, sign: bool) -> Fallible<()> {
+        self.validate(path)?;
+        self.roots.add(path)?;
+        let info = self.db.info(path)?;
+        let mut out = Output::new(Some(wire), &[])?;
+        out.dump(path.as_bytes())?;
+        let hash = paths::hex(&out.hashes.archive.finish()?);
+        if hash != info.hash && !info.hash.bytes().all(|c| c == b'0') {
+            return Err(format!("hash of path `{path}' has changed from `{}' to `{hash}'!", info.hash).into());
+        }
+        out.number(MAGIC)?;
+        out.bytes(path.as_bytes())?;
+        out.number(info.references.len() as u64)?;
+        for reference in &info.references { out.bytes(reference.as_bytes())?; }
+        out.bytes(info.deriver.as_bytes())?;
+        if sign {
+            let signature = self.sign(&paths::hex(&out.hashes.archive.finish()?))?;
+            out.number(1)?;
+            out.bytes(&signature)?;
+        } else {
+            out.number(0)?;
+        }
+        out.flush()
+    }
+
+    #[unconfined]
+    fn content_addressed(&self, info: &Info, unpacked: &str) -> Fallible<bool> {
+        if !info.deriver.is_empty() { return Ok(false); }
+        let store = self.settings.store.as_str();
+        let name = paths::name(store, &info.path).ok_or("invalid path")?;
+        if info.references.is_empty() && paths::fixed(store, true, "sha256", &info.hash, name)? == info.path {
+            return Ok(true);
+        }
+        let meta = fs::symlink_metadata(unpacked)?;
+        if !meta.is_file() || meta.mode() & 0o111 != 0 { return Ok(false); }
+        let digest = paths::hex(&files::digest(unpacked, "sha256")?);
+        if paths::text(store, name, &digest, &info.references)? == info.path { return Ok(true); }
+        Ok(info.references.is_empty() && paths::fixed(store, false, "sha256", &digest, name)? == info.path)
+    }
+
+    #[unconfined]
+    pub fn import(&mut self, wire: &mut Wire) -> Fallible<Vec<String>> {
+        let mut input = Input::new(Source::Tunnel(wire, Cursor::new(Vec::new())), "sha256", false)?;
+        let mut imported = Vec::new();
+        loop {
+            match input.number()? {
+                0 => return Ok(imported),
+                1 => {}
+                _ => return Err("invalid archive sequence".into()),
+            }
+            let stage = self.stage()?;
+            input.hashes.archive = paths::Digest::new("sha256")?;
+            input.restore(&stage.item)?;
+            let hash = paths::hex(&input.hashes.archive.finish()?);
+            let size = input.hashes.archive.size;
+            if input.number()? != MAGIC { return Err("normalized archive cannot be imported; wrong format".into()); }
+            let path = input.text()?;
+            self.validate(&path)?;
+            let mut references = Vec::new();
+            let count = u32::try_from(input.number()?).map_err(|_| "invalid reference count")?;
+            for _ in 0..count {
+                let item = input.text()?;
+                self.validate(&item)?;
+                references.push(item);
+            }
+            references.sort_unstable();
+            references.dedup();
+            let deriver = input.text()?;
+            if !deriver.is_empty() { self.validate(&deriver)?; }
+            let mut info = Info { path, hash, time: 0, size, references, deriver };
+            let signed = paths::hex(&input.hashes.archive.finish()?);
+            let verified = match input.number()? {
+                0 => Err(format!("imported archive of `{}' lacks a signature", info.path).into()),
+                1 => self.verify_signature(&input.bytes(16_777_216)?, &signed),
+                _ => return Err("invalid signature marker".into()),
+            };
+            if let Err(error) = verified {
+                if !self.content_addressed(&info, &stage.item)? { return Err(error); }
+            }
+            if !info.deriver.is_empty() && !self.db.valid(&info.deriver)? { info.deriver.clear(); }
+            imported.push(self.install(stage, info, false)?);
+        }
+    }
+}

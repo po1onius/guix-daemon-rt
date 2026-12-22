@@ -1,0 +1,319 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use crate::substitute::Availability;
+use crate::{derivation::Derivation, nar, paths, store::Store, wire::Wire, Failure, Fallible};
+
+#[derive(Drop)]
+pub struct Goal {
+    pub file: String,
+    pub drv: Derivation,
+    pub mode: u32,
+    pub needed: HashSet<String>,
+    pub deferred: Vec<String>,
+    pub declined: bool,
+    pub postponed: Option<std::time::Instant>,
+}
+
+#[derive(Drop)]
+pub struct Schedule {
+    waiting: BTreeMap<String, usize>,
+    users: BTreeMap<String, Vec<String>>,
+    pub ready: VecDeque<String>,
+    failed: HashSet<String>,
+}
+
+impl Schedule {
+    #[never_panics]
+    pub fn new() -> Schedule {
+        Schedule { waiting: BTreeMap::new(), users: BTreeMap::new(), ready: VecDeque::new(), failed: HashSet::new() }
+    }
+
+    #[never_panics]
+    pub fn add(&mut self, name: &str, dependencies: Vec<String>) {
+        if dependencies.is_empty() {
+            self.ready.push_back(name.to_string());
+            return;
+        }
+        self.waiting.insert(name.to_string(), dependencies.len());
+        for input in dependencies {
+            self.users.entry(input).or_default().push(name.to_string());
+        }
+    }
+
+    #[never_panics]
+    pub fn finish(&mut self, name: &str, success: bool) {
+        let Some(users) = self.users.remove(name) else { return };
+        for user in users {
+            if !success { self.failed.insert(user.clone()); }
+            if let Some(left) = self.waiting.get_mut(&user) {
+                *left = left.saturating_sub(1);
+                if *left == 0 { self.ready.push_back(user); }
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Plan {
+    goals: BTreeMap<String, Goal>,
+    pub queue: Schedule,
+    pub error: Option<Failure>,
+}
+
+impl Plan {
+    #[never_panics]
+    fn new() -> Plan {
+        Plan { goals: BTreeMap::new(), queue: Schedule::new(), error: None }
+    }
+
+    #[never_panics]
+    fn order(&mut self) {
+        for (name, goal) in &self.goals {
+            let mut dependencies = Vec::new();
+            for input in goal.drv.inputs.keys() {
+                if self.queue.failed.contains(input) { self.queue.failed.insert(name.clone()); }
+                if self.goals.contains_key(input) { dependencies.push(input.clone()); }
+            }
+            self.queue.add(name, dependencies);
+        }
+    }
+
+    #[unconfined]
+    pub fn reject(&mut self, wire: &mut Wire, name: &str, reason: Failure, keep_going: bool) -> Fallible<()> {
+        let message = format!("build of `{name}' failed: {}", reason.message);
+        let failure = Failure { status: reason.status, message };
+        if !keep_going { return Err(failure); }
+        wire.log(format!("构建目标 {name} 失败，继续处理独立目标，{}\n", reason.message).as_bytes())?;
+        if self.error.as_ref().is_none_or(|other| other.status < failure.status) {
+            self.error = Some(failure);
+        }
+        self.queue.failed.insert(name.to_string());
+        self.queue.finish(name, false);
+        Ok(())
+    }
+
+    #[never_panics]
+    pub fn pending(&self) -> bool { !self.goals.is_empty() }
+
+    #[never_panics]
+    pub fn next(&mut self) -> Option<Goal> {
+        while let Some(name) = self.queue.ready.pop_front() {
+            let goal = self.goals.remove(&name)?;
+            if !self.queue.failed.contains(&name) { return Some(goal); }
+            self.queue.finish(&name, false);
+        }
+        None
+    }
+
+    #[never_panics]
+    pub fn retry(&mut self, goal: Goal) {
+        self.queue.ready.push_back(goal.file.clone());
+        self.goals.insert(goal.file.clone(), goal);
+    }
+}
+
+#[total]
+pub fn allowed(mode: u32, trusted: bool) -> bool
+    ensures { result ≡ true ↔ (mode < 3) × ((mode ≡ 1) → (trusted ≡ true)) }
+{
+    mode <= 2 && (mode != 1 || trusted)
+}
+
+#[never_panics]
+fn selection(store: &str, value: &str) -> Fallible<(String, Vec<String>)> {
+    let mut names = Vec::new();
+    let path = match value.strip_prefix(store).and_then(|suffix| suffix.split_once('!')) {
+        None => value.to_string(),
+        Some((base, requested)) => {
+            if !base.ends_with(".drv") { return Err(format!("outputs requested for non-derivation `{base}'").into()); }
+            for name in requested.split(',') {
+                if !paths::valid_name(name) { return Err(format!("invalid output name `{name}'").into()); }
+                names.push(name.to_string());
+            }
+            format!("{store}{base}")
+        }
+    };
+    paths::validate(store, &path)?;
+    Ok((path, names))
+}
+
+impl Store {
+    #[unconfined]
+    pub fn sound(&mut self, path: &str, repair: bool) -> Fallible<bool> {
+        if !self.db.valid(path)? { return Ok(false); }
+        if !repair { return Ok(true); }
+        let expected = self.db.info(path)?.hash;
+        match nar::digest(path.as_bytes()) {
+            Ok((bytes, _)) => Ok(paths::hex(&bytes) == expected || expected.bytes().all(|b| b == b'0')),
+            Err(_) => Ok(false),
+        }
+    }
+
+    pub fn producer(&mut self, path: &str) -> Fallible<Option<String>> {
+        let mut candidates = self.db.derivers(path)?;
+        if candidates.is_empty() { return Ok(None); }
+        let preferred = self.db.info(path)?.deriver;
+        if candidates.contains(&preferred) { return Ok(Some(preferred)); }
+        Ok(candidates.pop())
+    }
+
+    #[unconfined]
+    fn check_closure(&mut self, wire: &mut Wire, outputs: Vec<String>, seen: &mut HashSet<String>) -> Fallible<Vec<String>> {
+        let mut work = Vec::new();
+        let mut rebuild = BTreeSet::new();
+        for path in outputs {
+            if seen.insert(path.clone()) { work.extend(self.db.refs(&path)?); }
+        }
+        while let Some(path) = work.pop() {
+            if !seen.insert(path.clone()) { continue; }
+            self.validate(&path)?;
+            self.roots.add(&path)?;
+            if !self.sound(&path, true)? {
+                wire.log(format!("检测到依赖损坏，准备修复 {path}\n").as_bytes())?;
+                if let Some(producer) = self.producer(&path)? {
+                    rebuild.insert(producer);
+                } else if !self.substitute(wire, &path, true)? {
+                    return Err(format!("cannot repair path `{path}'").into());
+                }
+            }
+            work.extend(self.db.refs(&path)?);
+        }
+        Ok(rebuild.into_iter().collect())
+    }
+
+    #[unconfined]
+    pub fn plan(&mut self, wire: &mut Wire, targets: Vec<String>, mode: u32) -> Fallible<Plan> {
+        if !allowed(mode, wire.peer.trusted()) {
+            return Err(if mode == 1 { "repairing is a privileged operation" } else { "invalid build mode" }.into());
+        }
+        let mut plan = Plan::new();
+        let mut pending = Vec::new();
+        let mut checked = HashSet::new();
+        for target in targets {
+            let (path, outputs) = selection(&self.settings.store, &target)?;
+            pending.push((path, outputs, mode));
+        }
+        while let Some((path, wanted, operation)) = pending.pop() {
+            if plan.queue.failed.contains(&path) { continue; }
+            let result = self.prepare_goal(wire, &mut plan, &mut pending, &mut checked, &path, &wanted, operation);
+            if let Err(error) = result {
+                plan.reject(wire, &path, error, self.settings.keep_going)?;
+            }
+        }
+        plan.order();
+        Ok(plan)
+    }
+
+    #[unconfined]
+    fn prepare_goal(&mut self, wire: &mut Wire, plan: &mut Plan, pending: &mut Vec<(String, Vec<String>, u32)>,
+                    checked: &mut HashSet<String>, path: &str, wanted: &[String], operation: u32) -> Fallible<()> {
+        self.roots.add(path)?;
+        if !path.ends_with(".drv") {
+            self.substitute(wire, path, operation == 1)?;
+            return Ok(());
+        }
+        if let Some(previous) = plan.goals.get_mut(path) {
+            if operation == 2 { previous.mode = operation; }
+            previous.drv.selected(wanted)?;
+            return Ok(());
+        }
+        if !self.substitute(wire, path, false)? {
+            return Err(format!("cannot build missing derivation `{path}'").into());
+        }
+        let drv = Derivation::read(&self.settings.store, path)?;
+        let repair = operation == 1;
+        let mut missing = false;
+        let mut deferred = Vec::new();
+        for output in drv.outputs.values() { self.roots.add(&output.path)?; }
+        let selection = drv.selected(wanted)?;
+        for output in &selection {
+            if self.sound(output, repair)? { continue; }
+            if self.settings.cache_failures && self.db.failed(output)? {
+                if self.settings.trace { wire.log(format!("@ build-failed {path} - cached\n").as_bytes())?; }
+                return Err(Failure { status: 100, message: format!("builder for `{path}' failed previously (cached)") });
+            }
+            if drv.env.get("allowSubstitutes").map(|v| v == "1").unwrap_or(true) {
+                match self.obtain(wire, output, repair) {
+                    Ok(Availability::Available) => continue,
+                    Ok(Availability::Incomplete) => deferred.push(output.clone()),
+                    Err(error) if !self.settings.fallback => return Err(error),
+                    _ => {}
+                }
+            }
+            missing = true;
+        }
+        if !missing && operation != 2 {
+            if repair {
+                for producer in self.check_closure(wire, selection, checked)? {
+                    pending.push((producer, Vec::new(), 1));
+                }
+            }
+            return Ok(());
+        }
+        if missing && operation == 2 {
+            return Err(format!("`{path}' is missing outputs; build it normally before using `--check'").into());
+        }
+        for source in &drv.sources {
+            if !self.substitute(wire, source, false)? {
+                return Err(format!("cannot build `{path}', missing source `{source}'").into());
+            }
+        }
+        for (dependency, names) in &drv.inputs {
+            pending.push((dependency.clone(), names.clone(), if repair { 1 } else { 0 }));
+        }
+        plan.goals.insert(path.to_string(), Goal {
+            file: path.to_string(), drv, mode: operation, needed: HashSet::new(), deferred,
+            declined: false, postponed: None,
+        });
+        Ok(())
+    }
+
+    pub fn closure(&mut self, roots: Vec<String>) -> Fallible<BTreeSet<String>> {
+        let mut seen = BTreeSet::new();
+        let mut stack = roots;
+        while let Some(path) = stack.pop() {
+            if !seen.insert(path.clone()) { continue; }
+            self.validate(&path)?;
+            self.db.require(&path)?;
+            stack.extend(self.db.refs(&path)?);
+        }
+        Ok(seen)
+    }
+
+    #[unconfined]
+    pub fn inputs(&mut self, drv: &Derivation) -> Fallible<Vec<String>> {
+        let mut roots = drv.sources.clone();
+        for (path, wanted) in &drv.inputs {
+            let dep = Derivation::read(&self.settings.store, path)?;
+            roots.extend(dep.selected(wanted)?);
+        }
+        let closure = self.closure(roots)?;
+        for path in &closure { self.roots.add(path)?; }
+        Ok(closure.into_iter().collect())
+    }
+
+    #[unconfined]
+    pub fn export_graphs(&mut self, drv: &Derivation, work: &str) -> Fallible<()> {
+        let Some(graphs) = drv.env.get("exportReferencesGraph") else { return Ok(()) };
+        let mut args = graphs.split_ascii_whitespace();
+        while let Some(name) = args.next() {
+            if !paths::valid_name(name) { return Err("invalid reference graph file name".into()); }
+            let target = args.next().ok_or("odd number of tokens in exportReferencesGraph")?;
+            let rest = target.strip_prefix(&format!("{}/", self.settings.store)).ok_or("exportReferencesGraph contains a non-store path")?;
+            let base = rest.split('/').next().ok_or("invalid reference graph path")?;
+            let mut graph = self.closure(vec![format!("{}/{base}", self.settings.store)])?;
+            let mut extra = Vec::new();
+            for item in &graph {
+                if item.ends_with(".drv") { extra.extend(self.db.outputs(item)?); }
+            }
+            graph.extend(self.closure(extra)?);
+            let mut text = String::new();
+            for path in graph {
+                let refs = self.db.refs(&path)?;
+                text.push_str(&format!("{path}\n\n{}\n", refs.len()));
+                for reference in refs { text.push_str(&reference); text.push('\n'); }
+            }
+            std::fs::write(format!("{work}/{name}"), text)?;
+        }
+        Ok(())
+    }
+}

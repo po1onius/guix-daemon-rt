@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use Bool, List, [], eqb, false, not, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_ascii_digit, is_within
+
+abbrev pub store_byte : ℕ → Bool
+store_byte b = is_ascii_alphanumeric b || eqb b 43 || eqb b 45 || eqb b 46 || eqb b 95 || eqb b 63 || eqb b 61
+
+abbrev pub store_suffix : List ℕ → Bool
+store_suffix [] = true
+store_suffix (b ∷ rest) = store_byte b && store_suffix rest
+
+abbrev pub store_name : List ℕ → Bool
+store_name [] = false
+store_name (first ∷ rest) = not (eqb first 46) && store_byte first && store_suffix rest
+
+abbrev pub nar_bytes : List ℕ → Bool
+nar_bytes [] = true
+nar_bytes (b ∷ rest) = not (eqb b 0) && not (eqb b 47) && nar_bytes rest
+
+abbrev pub nar_component : List ℕ → Bool
+nar_component [] = false
+nar_component (a ∷ []) = not (eqb a 46) && nar_bytes (a ∷ [])
+nar_component (a ∷ b ∷ []) = not (eqb a 46 && eqb b 46) && nar_bytes (a ∷ b ∷ [])
+nar_component (a ∷ b ∷ c ∷ rest) = nar_bytes (a ∷ b ∷ c ∷ rest)
+
+abbrev pub hash_digit : ℕ → Bool
+hash_digit b = is_ascii_digit b || is_within 97 100 b || is_within 102 110 b || is_within 112 115 b || is_within 118 122 b
+
+abbrev pub hash_digits : List ℕ → Bool
+hash_digits [] = true
+hash_digits (b ∷ rest) = hash_digit b && hash_digits rest

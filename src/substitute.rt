@@ -1,0 +1,254 @@
+use std::collections::{BTreeMap, HashSet};
+use crate::config::Settings;
+use crate::files::Stage;
+use crate::locks::{self, OutputLock};
+use crate::log::Watch;
+use crate::plan::Schedule;
+use crate::{db::Info, nar, paths, process::Agent, store::Store, wire::Wire, Fallible};
+
+#[derive(Drop)]
+pub struct Substitute {
+    pub path: String,
+    pub deriver: String,
+    pub references: Vec<String>,
+    pub download: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Availability {
+    Available,
+    Missing,
+    Incomplete,
+}
+
+#[derive(Drop)]
+struct Download {
+    agent: Agent,
+    item: Substitute,
+    stage: Stage,
+    lock: OutputLock,
+    watch: Watch,
+    repair: bool,
+}
+
+impl Download {
+    #[unconfined]
+    fn progress(&mut self, wire: &mut Wire, ready: i32, settings: &Settings) -> Fallible<Option<String>> {
+        self.watch.check_time(settings)?;
+        if !self.agent.ready(ready) { return Ok(None); }
+        self.watch.touch();
+        self.agent.progress(wire, ready)
+    }
+}
+
+impl Agent {
+    #[unconfined]
+    fn size(&mut self, wire: &mut Wire) -> Fallible<u64> {
+        self.line(wire)?.parse().map_err(|_| "integer expected from substituter".into())
+    }
+}
+
+impl Store {
+    #[unconfined]
+    pub fn substitutes(&mut self, wire: &mut Wire, paths: &[String], details: bool) -> Fallible<Vec<Substitute>> {
+        for path in paths { self.validate(path)?; }
+        if !self.settings.substitutes || paths.is_empty() { return Ok(Vec::new()); }
+        let mut agent = match self.query.take() {
+            Some(agent) => agent,
+            None => Agent::new(&self.settings, &["substitute", "--query"])?,
+        };
+        let command = if details { "info" } else { "have" };
+        let mut remaining = HashSet::new();
+        for path in paths { remaining.insert(path.clone()); }
+        agent.write(format!("{command} {}", paths.join(" ")).as_bytes())?;
+        let mut replies = BTreeMap::new();
+        loop {
+            let path = agent.line(wire)?;
+            if path.is_empty() { break; }
+            if !remaining.remove(&path) { return Err(format!("got unexpected path `{path}' from substituter").into()); }
+            let mut item = Substitute {
+                path: path.clone(), deriver: String::new(), references: Vec::new(), download: 0, size: 0,
+            };
+            if details {
+                item.deriver = agent.line(wire)?;
+                if !item.deriver.is_empty() { self.validate(&item.deriver)?; }
+                for _ in 0..agent.size(wire)? {
+                    let reference = agent.line(wire)?;
+                    self.validate(&reference)?;
+                    item.references.push(reference);
+                }
+                item.references.sort_unstable();
+                item.references.dedup();
+                item.download = agent.size(wire)?;
+                item.size = agent.size(wire)?;
+            }
+            replies.insert(path, item);
+        }
+        self.query = Some(agent);
+        Ok(replies.into_values().collect())
+    }
+
+    #[unconfined]
+    fn candidates(&mut self, wire: &mut Wire, path: &str,
+                  items: &mut BTreeMap<String, Substitute>) -> Fallible<Availability> {
+        let mut layer = vec![path.to_string()];
+        let mut seen = HashSet::new();
+        seen.insert(path.to_string());
+        while !layer.is_empty() {
+            let mut next = Vec::new();
+            for batch in layer.chunks(256) {
+                let replies = self.substitutes(wire, batch, true)?;
+                if replies.len() != batch.len() {
+                    return Ok(if items.is_empty() { Availability::Missing } else { Availability::Incomplete });
+                }
+                for item in replies {
+                    for reference in &item.references {
+                        if !seen.insert(reference.clone()) { continue; }
+                        self.roots.add(reference)?;
+                        if !self.db.valid(reference)? { next.push(reference.clone()); }
+                    }
+                    items.insert(item.path.clone(), item);
+                }
+            }
+            layer = next;
+        }
+        Ok(Availability::Available)
+    }
+
+    #[unconfined]
+    fn launch_download(&mut self, wire: &mut Wire, item: Substitute, repair: bool,
+                       lock: OutputLock, pool: &mut Vec<Agent>) -> Fallible<Download> {
+        let stage = self.stage()?;
+        let mut agent = match pool.pop().or_else(|| self.fetch.take()) {
+            Some(agent) => agent,
+            None => Agent::new(&self.settings, &["substitute", "--substitute"])?,
+        };
+        let path = item.path.as_str();
+        agent.write(format!("substitute {path} {}", stage.item).as_bytes())?;
+        if self.settings.trace { wire.log(format!("@ substituter-started {path} substitute\n").as_bytes())?; }
+        if self.settings.debug { eprintln!("开始下载替代项 {path}，辅助进程 {}", agent.child.pid); }
+        Ok(Download { agent, item, stage, lock, watch: Watch::new(), repair })
+    }
+
+    #[unconfined]
+    fn finish_download(&mut self, wire: &mut Wire, download: Download, status: &str) -> Fallible<Agent> {
+        let Download { agent, item, stage, lock, repair, .. } = download;
+        let path = item.path.as_str();
+        let mut reply = status.split_ascii_whitespace();
+        let word = reply.next().unwrap_or("");
+        if word == "hash-mismatch" {
+            if self.settings.trace {
+                let reason = status.strip_prefix("hash-mismatch ").unwrap_or("");
+                wire.log(format!("@ hash-mismatch {path} {reason}\n").as_bytes())?;
+            }
+            return Err(format!("hash mismatch for substituted item `{path}'").into());
+        }
+        if word != "success" { return Err(format!("fetching path `{path}' (status: '{status}')").into()); }
+        let claimed = reply.next().ok_or("missing substitute hash")?;
+        let size: u64 = reply.next().ok_or("missing NAR size")?.parse().map_err(|_| "invalid NAR size")?;
+        let (algorithm, expected) = claimed.split_once(':').ok_or("bad hash from substituter")?;
+        let mut output = nar::Output::checking(None, &[], algorithm, false)?;
+        output.dump(stage.item.as_bytes())?;
+        let digest = output.hashes.content()?;
+        if expected != paths::hex(&digest) && expected != paths::base32(&digest) {
+            return Err(format!("hash mismatch for substituted item `{path}'").into());
+        }
+        let hash = paths::hex(&output.hashes.archive.finish()?);
+        let actual_size = output.hashes.archive.size;
+        if item.size != 0 && size != 0 && item.size != size {
+            return Err("substitute NAR size changed between query and download".into());
+        }
+        if size != 0 && size != actual_size {
+            eprintln!("替代源声明 {path} 的归档大小为 {size}，本地重新归档为 {actual_size}，内容摘要一致");
+        }
+        let info = Info {
+            path: item.path, deriver: item.deriver, hash, time: 0,
+            size: if size == 0 || algorithm != "sha256" { actual_size } else { size }, references: item.references,
+        };
+        self.install_locked(stage, info, repair, lock)?;
+        Ok(agent)
+    }
+
+    #[unconfined]
+    pub fn substitute(&mut self, wire: &mut Wire, path: &str, repair: bool) -> Fallible<bool> {
+        Ok(matches!(self.obtain(wire, path, repair)?, Availability::Available))
+    }
+
+    #[unconfined]
+    pub fn obtain(&mut self, wire: &mut Wire, path: &str, repair: bool) -> Fallible<Availability> {
+        self.validate(path)?;
+        self.roots.add(path)?;
+        if !repair && self.db.valid(path)? { return Ok(Availability::Available); }
+        if !self.settings.substitutes { return Ok(Availability::Missing); }
+        let mut items = BTreeMap::new();
+        match self.candidates(wire, path, &mut items)? {
+            Availability::Available => {}
+            other => return Ok(other),
+        }
+        let mut queue = Schedule::new();
+        for (name, item) in &items {
+            let mut dependencies = Vec::new();
+            for reference in &item.references {
+                if reference != name && items.contains_key(reference) { dependencies.push(reference.clone()); }
+            }
+            queue.add(name, dependencies);
+        }
+        let slots = self.settings.jobs.max(1) as usize;
+        let mut pool = Vec::new();
+        let mut active = Vec::new();
+        while !items.is_empty() || !active.is_empty() {
+            let pending = items.len();
+            for _ in 0..queue.ready.len() {
+                if active.len() >= slots { break; }
+                let Some(name) = queue.ready.pop_front() else { break };
+                let replace = repair && name == path;
+                let Some(lock) = locks::try_output(&name)? else {
+                    queue.ready.push_back(name);
+                    continue;
+                };
+                let item = items.remove(&name).ok_or("替代下载计划不完整")?;
+                if !replace && self.db.valid(&name)? {
+                    queue.finish(&name, true);
+                    continue;
+                }
+                active.push(self.launch_download(wire, item, replace, lock, &mut pool)?);
+            }
+            if active.is_empty() {
+                if items.is_empty() { break; }
+                if queue.ready.is_empty() { return Ok(Availability::Incomplete); }
+                if items.len() == pending { wire.wait(&[], 50)?; }
+                continue;
+            }
+            let mut fds = Vec::new();
+            for download in &active { download.agent.descriptors(&mut fds); }
+            let ready = if active.iter().any(|job| job.agent.ready(-1)) { -1 } else { wire.wait(&fds, 200)? };
+            let mut next = Vec::new();
+            for mut download in active {
+                let (name, result) = match download.progress(wire, ready, &self.settings) {
+                    Ok(None) => { next.push(download); continue; }
+                    Ok(Some(status)) => (download.item.path.clone(), self.finish_download(wire, download, &status)),
+                    Err(error) => (download.item.path.clone(), Err(error)),
+                };
+                match result {
+                    Ok(agent) => {
+                        if self.settings.trace { wire.log(format!("@ substituter-succeeded {name}\n").as_bytes())?; }
+                        queue.finish(&name, true);
+                        pool.push(agent);
+                    }
+                    Err(error) => {
+                        if self.settings.trace {
+                            let reason = if error.status == 101 { "timeout".to_string() } else { format!("1 {}", error.message) };
+                            wire.log(format!("@ substituter-failed {name} {reason}\n").as_bytes())?;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            active = next;
+            if active.len() > 1 { active.rotate_left(1); }
+        }
+        if let Some(agent) = pool.pop() { self.fetch = Some(agent); }
+        Ok(Availability::Available)
+    }
+}

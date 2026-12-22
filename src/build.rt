@@ -1,0 +1,757 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufReader, Read, PipeReader, pipe};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt};
+use crate::config::Settings;
+use crate::db::Info;
+use crate::isolation::{Account, Network, Sandbox};
+use crate::log::Log;
+use crate::plan::Goal;
+use crate::process::{Agent, Child};
+use crate::store::Store;
+use crate::wire::Wire;
+use crate::{ffi, files, locks, maintenance, nar, paths, process, Failure, Fallible};
+
+struct Workspace {
+    dir: String,
+    work: String,
+    inside: String,
+    stage: Option<files::Stage>,
+    keep: bool,
+}
+
+impl Drop for Workspace {
+    #[unconfined]
+    fn drop(&mut self) {
+        if !self.keep {
+            if let Err(error) = files::remove(&self.dir) {
+                eprintln!("清理构建目录 {} 失败: {}", self.dir, error.message);
+            }
+        }
+    }
+}
+
+impl Workspace {
+    #[unconfined]
+    fn new(store: &mut Store, goal: &Goal, user: Option<&Account>) -> Fallible<Workspace> {
+        let sandbox = store.settings.sandbox && !goal.drv.builder.starts_with("builtin:");
+        let name = paths::name(&store.settings.store, &goal.file).ok_or("派生名称无效")?;
+        let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+        let mut index = 0usize;
+        let dir = loop {
+            let path = format!("{tmp}/guix-build-{name}-{index}");
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => break path,
+                Err(error) if error.raw_os_error() == Some(17) => {
+                    index = index.checked_add(1).ok_or("构建目录重名")?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let private = sandbox || user.is_some();
+        let work = if private { format!("{dir}/top") } else { dir.clone() };
+        let inside = if sandbox { format!("/tmp/guix-build-{name}-0") } else { work.clone() };
+        let mut workspace = Workspace { dir, work, inside, stage: None, keep: false };
+        if private {
+            fs::DirBuilder::new().mode(0o700).create(&workspace.work)?;
+            if !sandbox {
+                if let Some(user) = user {
+                    chown(&workspace.dir, None, Some(user.gid))?;
+                    files::mode(workspace.dir.as_bytes(), 0o710)?;
+                }
+            }
+        }
+        if sandbox { workspace.stage = Some(store.stage()?); }
+        store.export_graphs(&goal.drv, &workspace.work)?;
+        if let Some(user) = user { chown(&workspace.work, Some(user.uid), Some(user.gid))?; }
+        Ok(workspace)
+    }
+
+    #[unconfined]
+    fn preserve(&mut self, user: Option<&Account>, peer: ffi::Peer) -> Fallible<()> {
+        self.keep = true;
+        if peer.uid == 0 || peer.uid == ffi::getuid() { return Ok(()); }
+        if self.work == self.dir { return Err("无法隔离未启用沙箱的构建目录".into()); }
+        files::mode(self.dir.as_bytes(), 0o700)?;
+        let owner = user.map(|account| account.uid).unwrap_or_else(|| ffi::getuid());
+        files::hand_over(&self.work, &format!("{}/transfer", self.dir), owner, peer)?;
+        chown(&self.dir, Some(peer.uid), None)?;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn root(&self) -> &str {
+        match &self.stage {
+            None => "",
+            Some(stage) => stage.item.as_str(),
+        }
+    }
+}
+
+struct Destination {
+    target: String,
+    actual: String,
+    publish: bool,
+    cleanup: bool,
+}
+
+impl Drop for Destination {
+    #[unconfined]
+    fn drop(&mut self) {
+        if self.cleanup {
+            if let Err(error) = files::remove(&self.actual) {
+                eprintln!("清理未登记的构建输出 {} 失败: {}", self.actual, error.message);
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Layout {
+    outputs: Vec<Destination>,
+    redirects: Vec<(String, String)>,
+}
+
+impl Layout {
+    #[unconfined]
+    fn new(store: &mut Store, goal: &Goal, workspace: &Workspace) -> Fallible<Layout> {
+        let mut outputs = Vec::new();
+        let mut redirects = Vec::new();
+        for out in goal.drv.outputs.values() {
+            let path = &out.path;
+            let valid = store.db.valid(path)?;
+            let publish = goal.mode != 2 && goal.needed.contains(path);
+            let root = workspace.root();
+            let actual = if !root.is_empty() {
+                format!("{root}{path}")
+            } else if valid {
+                let base = paths::direct(&store.settings.store, path).ok_or("无效输出路径")?;
+                let (old, name) = base.split_once('-').ok_or("无效输出名称")?;
+                let bytes = paths::hash("sha256", format!("rewrite:{}:{path}", goal.file).as_bytes())?;
+                let new = paths::base32(bytes.get(..20).ok_or("无效输出摘要")?);
+                let replacement = format!("{}/{}-{name}", store.settings.store, new);
+                if store.db.valid(&replacement)? { return Err("临时输出路径已有注册项".into()); }
+                store.roots.add(&replacement)?;
+                redirects.push((old.to_string(), new));
+                replacement
+            } else {
+                path.clone()
+            };
+            if root.is_empty() { files::remove(&actual)?; }
+            outputs.push(Destination { target: path.clone(), actual, publish, cleanup: root.is_empty() });
+        }
+        Ok(Layout { outputs, redirects })
+    }
+
+    #[never_panics]
+    fn redirect(&self, text: &str) -> String {
+        let mut value = text.to_string();
+        for (old, new) in &self.redirects {
+            value = value.split(old.as_str()).collect::<Vec<&str>>().join(new);
+        }
+        value
+    }
+}
+
+impl Goal {
+    fn environment(&self, settings: &Settings, top: &str, layout: &Layout) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), "/homeless-shelter".to_string());
+        env.insert("PATH".to_string(), "/path-not-set".to_string());
+        env.insert("NIX_STORE".to_string(), settings.store.clone());
+        env.insert("NIX_BUILD_CORES".to_string(), settings.cores.to_string());
+        for (key, value) in &self.drv.env { env.insert(key.clone(), layout.redirect(value)); }
+        for key in ["NIX_BUILD_TOP", "PWD", "TMPDIR", "TEMPDIR", "TMP", "TEMP"] {
+            env.insert(key.to_string(), top.to_string());
+        }
+        if self.drv.fixed().is_some() {
+            if let Some(names) = self.drv.env.get("impureEnvVars") {
+                for name in names.split_ascii_whitespace() {
+                    env.insert(name.to_string(), std::env::var(name).unwrap_or_default());
+                }
+            }
+        }
+        env
+    }
+
+    #[unconfined]
+    fn exec(&self, settings: &Settings, workspace: &Workspace, user: Option<&Account>,
+            inputs: &[String], layout: &Layout, output: i32, network: Option<Network>) -> Fallible<()> {
+        let input = File::open("/dev/null")?;
+        process::redirect(input.as_raw_fd(), output, output, None)?;
+        std::os::linux::umask(0o022);
+        let sandbox = Sandbox {
+            root: workspace.root(), settings, inputs, drv: &self.drv, account: user,
+            work: &workspace.work, inside: &workspace.inside, network: network.map(|net| net.into_client()),
+        };
+        sandbox.enter()?;
+        if self.drv.builder.starts_with("builtin:") {
+            if !matches!(self.drv.builder.as_str(), "builtin:download" | "builtin:git-download") {
+                return Err(format!("unsupported builtin function '{}'", self.drv.builder).into());
+            }
+            if self.drv.fixed().is_none() { return Err("download must have a fixed-output hash".into()); }
+            let out = layout.outputs.first().ok_or("missing output")?;
+            let mut env = process::environment();
+            env.insert("NIX_STORE".to_string(), settings.store.clone());
+            env.insert("_NIX_OPTIONS".to_string(), settings.pack()?);
+            let argv = ["guix".to_string(), "perform-download".to_string(), self.file.clone(), out.actual.clone()];
+            return process::exec(&settings.guix, &argv, &env);
+        }
+        if !self.drv.builder.starts_with('/') { return Err("builder must be an absolute path".into()); }
+        let canonical = fs::canonicalize(&self.drv.builder)?;
+        let program = canonical.to_str().ok_or("构建器路径编码无效")?;
+        if !program.starts_with(&format!("{}/", settings.store)) {
+            return Err(format!("derivation builder `{program}' is outside the store").into());
+        }
+        if self.drv.system.split_once('-').map(|(_, os)| os) != settings.system.split_once('-').map(|(_, os)| os) {
+            if settings.trace { eprintln!("@ unsupported-platform {} {}", self.file, self.drv.system); }
+            return Err(format!("a `{}' is required to build `{}', but I am a `{}'", self.drv.system, self.file, settings.system).into());
+        }
+        let mut argv = Vec::new();
+        argv.push(self.drv.builder.rsplit('/').next().unwrap_or("").to_string());
+        for arg in &self.drv.args { argv.push(layout.redirect(arg)); }
+        let env = self.environment(settings, &workspace.inside, layout);
+        process::exec(program, &argv, &env)
+    }
+}
+
+#[derive(Drop)]
+enum Location {
+    Local(Workspace),
+    Remote(Option<BufReader<PipeReader>>),
+}
+
+#[derive(Clone, Copy)]
+enum Completion {
+    Pending,
+    Exited(i32),
+    Rejected,
+}
+
+#[total]
+fn cacheable(status: u32, rejected: bool, fixed: bool) -> bool
+    ensures { result ≡ true ↔ (fixed ≡ false) × ((status ≡ 100) ⊎ (rejected ≡ true)) }
+{
+    !fixed && (status == 100 || rejected)
+}
+
+#[derive(Drop)]
+struct Running {
+    child: Child,
+    output: PipeReader,
+    eof: bool,
+    completion: Completion,
+    log: Log,
+    location: Location,
+    network: Option<Child>,
+    layout: Layout,
+}
+
+#[derive(Drop)]
+struct Job {
+    goal: Goal,
+    inputs: Vec<String>,
+    run: Running,
+    locks: Vec<locks::OutputLock>,
+    user: Option<Account>,
+    previous: BTreeMap<String, String>,
+    round: u32,
+}
+
+impl Running {
+    #[unconfined]
+    fn launch(store: &mut Store, wire: &mut Wire, goal: &Goal, user: Option<&Account>, inputs: &[String]) -> Fallible<Running> {
+        let workspace = Workspace::new(store, goal, user)?;
+        let layout = Layout::new(store, goal, &workspace)?;
+        let log = Log::open(&store.settings, &goal.file)?;
+        let needs_network = workspace.stage.is_some() && goal.drv.fixed().is_some();
+        let channels = Network::new(needs_network)?;
+        if needs_network && channels.is_none() {
+            eprintln!("未找到 slirp4netns 或 /dev/net/tun，固定输出构建 {} 将隔离网络", goal.file);
+        }
+        let (output, pipe_out) = pipe()?;
+        let Some(child) = process::fork()? else {
+            process::finish(goal.exec(&store.settings, &workspace, user, inputs, &layout, pipe_out.as_raw_fd(), channels));
+        };
+        drop(pipe_out);
+        let network = match channels {
+            Some(channels) => Some(channels.start(child.pid, store.settings.host_loopback, wire)?),
+            None => None,
+        };
+        if store.settings.debug {
+            eprintln!("开始构建 {}，进程 {}，输入 {} 个", goal.file, child.pid, inputs.len());
+        }
+        if store.settings.trace {
+            wire.log(format!("@ build-started {} - {} {} {}\n", goal.file, goal.drv.system, log.path, child.pid).as_bytes())?;
+        }
+        Ok(Running {
+            child, output, eof: false, completion: Completion::Pending, log,
+            location: Location::Local(workspace), network, layout,
+        })
+    }
+
+    #[unconfined]
+    fn progress(&mut self, ready: i32, settings: &Settings, wire: &mut Wire) -> Fallible<bool> {
+        self.log.watch.check_time(settings)?;
+        if let Location::Remote(channel) = &mut self.location {
+            if let Some(reader) = channel {
+                if ready == reader.get_ref().as_raw_fd() || !reader.buffer().is_empty() {
+                    let mut data = [0u8; 8192];
+                    let count = reader.read(&mut data)?;
+                    if count == 0 { *channel = None; }
+                    else {
+                        let message = data.get(..count).ok_or("远程构建消息长度无效")?;
+                        self.log.forward(settings, self.child.pid, message, wire)?;
+                    }
+                }
+            }
+        }
+        if !self.eof && ready == self.output.as_raw_fd() {
+            let mut buf = [0u8; 16384];
+            let n = self.output.read(&mut buf)?;
+            if n != 0 {
+                let bytes = buf.get(..n).ok_or("日志分块长度无效")?;
+                self.log.append(settings, self.child.pid, bytes, wire)?;
+            } else {
+                self.eof = true;
+            }
+        }
+        if !self.child.finished()? { return Ok(false); }
+        if !self.eof || matches!(&self.location, Location::Remote(Some(_))) { return Ok(false); }
+        let Some(status) = self.child.wait(false)? else { return Ok(false) };
+        self.completion = Completion::Exited(status);
+        self.log.close()?;
+        if status != 0 {
+            let message = if status & 127 != 0 {
+                format!("builder killed by signal {}", status & 127)
+            } else {
+                format!("builder failed with exit code {}", status >> 8)
+            };
+            let code = match &self.location {
+                Location::Remote(_) => match status >> 8 { 100 => 100, 101 => 101, _ => 1 },
+                Location::Local(workspace) => {
+                    let low = [&settings.store, &workspace.dir].iter()
+                        .any(|path| files::volume(path).is_ok_and(|(_, bytes)| bytes < 8 * 1024 * 1024));
+                    if low {
+                        wire.log("存储或构建目录可用空间不足 8 MiB，本次失败不写入缓存\n".as_bytes())?;
+                        1
+                    } else { 100 }
+                }
+            };
+            return Err(Failure { message, status: code });
+        }
+        Ok(true)
+    }
+}
+
+impl Goal {
+    fn references(&self, store: &mut Store, infos: &[Info]) -> Fallible<()> {
+        for (key, allow, recursive) in [
+            ("allowedReferences", true, false), ("disallowedReferences", false, false),
+            ("allowedRequisites", true, true), ("disallowedRequisites", false, true),
+        ] {
+            let Some(names) = self.drv.env.get(key) else { continue };
+            let mut requested = HashSet::new();
+            for name in names.split_ascii_whitespace() {
+                if let Some(output) = self.drv.outputs.get(name) {
+                    requested.insert(output.path.clone());
+                } else {
+                    store.validate(name)?;
+                    requested.insert(name.to_string());
+                }
+            }
+            for info in infos {
+                let mut pending = info.references.clone();
+                let mut seen = HashSet::new();
+                while let Some(item) = pending.pop() {
+                    if !seen.insert(item.clone()) || (recursive && item == info.path) { continue; }
+                    if requested.contains(&item) != allow {
+                        return Err(format!("output `{}' is not allowed to refer to path `{item}'", info.path).into());
+                    }
+                    if recursive {
+                        if let Some(local) = infos.iter().find(|i| i.path == item) {
+                            pending.extend(local.references.clone());
+                        } else {
+                            pending.extend(store.db.refs(&item)?);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn check_hash(&self, wire: &mut Wire, trace: bool, hashes: &nar::Hashes) -> Fallible<()> {
+        let Some(out) = self.drv.fixed() else { return Ok(()) };
+        let digest = hashes.content()?;
+        if paths::hex(&digest) != out.digest {
+            if trace {
+                let actual_hash = if out.algorithm.ends_with("md5") { paths::hex(&digest) } else { paths::base32(&digest) };
+                let expected = if out.algorithm.ends_with("md5") { out.digest.clone() } else { paths::base32(&paths::unhex(&out.digest)?) };
+                wire.log(format!("@ hash-mismatch {} {} {expected} {actual_hash}\n", out.path, out.algorithm).as_bytes())?;
+            }
+            return Err(format!("hash mismatch for store item '{}'", out.path).into());
+        }
+        Ok(())
+    }
+}
+
+impl Job {
+    #[unconfined]
+    fn inspect(&mut self, store: &mut Store, wire: &mut Wire) -> Fallible<Vec<Info>> {
+        let mut seen = HashSet::new();
+        let mut infos = Vec::new();
+        let mut candidates = self.inputs.clone();
+        for out in self.goal.drv.outputs.values() { candidates.push(out.path.clone()); }
+        for dest in &self.run.layout.outputs {
+            if !dest.publish && self.goal.mode != 2 { continue; }
+            let actual = dest.actual.as_str();
+            let meta = match fs::symlink_metadata(actual) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    if error.raw_os_error() == Some(2) { self.run.completion = Completion::Rejected; }
+                    return Err(format!("builder for `{}' failed to produce output path `{}': {error}", self.goal.file, dest.target).into());
+                }
+            };
+            if !meta.is_symlink() && meta.mode() & 0o022 != 0 {
+                self.run.completion = Completion::Rejected;
+                return Err(format!("suspicious ownership or permission on `{actual}'").into());
+            }
+            files::canonicalize(actual, self.user.as_ref().map(|user| user.uid), &mut seen)?;
+            if !self.run.layout.redirects.is_empty() || self.goal.drv.fixed().is_some() {
+                let stage = store.stage()?;
+                files::fresh_copy(actual, &stage.item, &self.run.layout.redirects)?;
+                files::publish(&stage.item, actual)?;
+            }
+            let (algorithm, flat) = match self.goal.drv.fixed() {
+                None => ("sha256", false),
+                Some(out) => match out.algorithm.strip_prefix("r:") {
+                    Some(kind) => (kind, false),
+                    None => {
+                        if !meta.is_file() || meta.mode() & 0o100 != 0 {
+                            return Err(format!("output path `{}' should be a non-executable regular file", out.path).into());
+                        }
+                        (out.algorithm.as_str(), true)
+                    }
+                },
+            };
+            let mut scanner = nar::Output::checking(None, &candidates, algorithm, flat)?;
+            scanner.dump(actual.as_bytes())?;
+            self.goal.check_hash(wire, store.settings.trace, &scanner.hashes)?;
+            let hash = paths::hex(&scanner.hashes.archive.finish()?);
+            let size = scanner.hashes.archive.size;
+            let references = scanner.take_references();
+            let expected = if self.goal.mode == 2 && store.db.valid(&dest.target)? {
+                Some(store.db.info(&dest.target)?.hash)
+            } else { self.previous.get(&dest.target).cloned() };
+            if let Some(old) = expected {
+                if old != hash {
+                    if store.settings.keep_failed {
+                        let check = format!("{}-check", dest.target);
+                        if !store.db.valid(&check)? {
+                            files::remove(&check)?;
+                            files::publish(actual, &check)?;
+                        }
+                    }
+                    let reason = if self.goal.mode == 2 { "differs" } else { "differs from previous round" };
+                    return Err(format!("derivation `{}' may not be deterministic: output `{}' {reason}", self.goal.file, dest.target).into());
+                }
+            }
+            self.previous.insert(dest.target.clone(), hash.clone());
+            infos.push(Info {
+                path: dest.target.clone(), hash, references, size, time: 0, deriver: self.goal.file.clone(),
+            });
+        }
+        self.goal.references(store, &infos)?;
+        Ok(infos)
+    }
+
+    #[unconfined]
+    fn done(&mut self, store: &mut Store, wire: &mut Wire) -> Fallible<bool> {
+        if matches!(&self.run.location, Location::Remote(_)) {
+            for out in self.goal.drv.outputs.values() {
+                store.db.require(&out.path)?;
+            }
+            if store.settings.trace { wire.log(format!("@ build-succeeded {} -\n", self.goal.file).as_bytes())?; }
+            return Ok(true);
+        }
+        let infos = self.inspect(store, wire)?;
+        if self.round <= store.settings.repeat && self.goal.drv.fixed().is_none() && self.goal.mode != 2 {
+            self.round = self.round.saturating_add(1);
+            for dest in &mut self.run.layout.outputs {
+                if dest.publish {
+                    if store.settings.keep_failed {
+                        let check = format!("{}-check", dest.target);
+                        if !store.db.valid(&check)? {
+                            files::remove(&check)?;
+                            files::publish(&dest.actual, &check)?;
+                        }
+                    } else {
+                        files::remove(&dest.actual)?;
+                    }
+                } else { files::remove(&dest.actual)?; }
+                dest.cleanup = false;
+            }
+            self.run = Running::launch(store, wire, &self.goal, self.user.as_ref(), &self.inputs)?;
+            return Ok(false);
+        }
+        let mut links = maintenance::Links::new();
+        let mut changes = Vec::new();
+        for dest in &mut self.run.layout.outputs {
+            if dest.publish {
+                if store.settings.deduplicate {
+                    let info = infos.iter().find(|info| info.path == dest.target).ok_or("缺少输出摘要")?;
+                    links.deduplicate(&store.settings.store, &dest.actual, Some(&info.hash))?;
+                }
+                changes.push(files::Publication::begin(&dest.actual, &dest.target)?);
+                dest.cleanup = false;
+                if self.round > 1 && store.settings.keep_failed {
+                    let previous = format!("{}-check", dest.target);
+                    if !store.db.valid(&previous)? { files::remove(&previous)?; }
+                }
+            } else if self.goal.mode == 2 || dest.actual != dest.target {
+                files::remove(&dest.actual)?;
+                dest.cleanup = false;
+            }
+        }
+        if self.goal.mode != 2 { store.register(&infos, changes)?; }
+        if store.settings.trace { wire.log(format!("@ build-succeeded {} -\n", self.goal.file).as_bytes())?; }
+        if store.settings.debug { eprintln!("构建完成 {}，轮次 {}", self.goal.file, self.round); }
+        Ok(true)
+    }
+
+    #[unconfined]
+    fn failure(&mut self, store: &mut Store, wire: &mut Wire, error: &Failure) -> Fallible<()> {
+        self.run.child.terminate();
+        self.run.log.close()?;
+        if store.settings.keep_failed {
+            if let Location::Local(workspace) = &mut self.run.location {
+                if let Err(reason) = workspace.preserve(self.user.as_ref(), wire.peer) {
+                    wire.log(format!("无法移交构建目录给用户 {}: {}\n", wire.peer.uid, reason.message).as_bytes())?;
+                }
+                wire.log(format!("保留失败构建目录 {}\n", workspace.work).as_bytes())?;
+            }
+        }
+        let rejected = matches!(self.run.completion, Completion::Rejected);
+        if store.settings.cache_failures && cacheable(error.status, rejected, self.goal.drv.fixed().is_some()) {
+            for path in &self.goal.needed {
+                store.db.run("INSERT OR IGNORE INTO FailedPaths(path,time) VALUES(?,strftime('%s','now'))", &[path])?;
+            }
+        }
+        if store.settings.trace {
+            let file = &self.goal.file;
+            let trace = match (&self.run.location, self.run.completion, error.status) {
+                (_, _, 101) => format!("@ build-failed {file} - timeout\n"),
+                (Location::Remote(_), Completion::Exited(status), 1) if status != 0 =>
+                    format!("@ hook-failed {file} - {status} {}\n", error.message),
+                _ => format!("@ build-failed {file} - 1 {}\n", error.message),
+            };
+            wire.log(trace.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+enum Start {
+    Wait(Goal),
+    Running(Job),
+    Reused,
+}
+
+impl Store {
+    #[unconfined]
+    fn start(&mut self, wire: &mut Wire, mut goal: Goal, running: &[Job], local_count: usize) -> Fallible<Start> {
+        let available = local_count < self.settings.jobs as usize;
+        let system = goal.drv.system.as_str();
+        let compatible = system == self.settings.system ||
+            (system == "i686-linux" && self.settings.system == "x86_64-linux") ||
+            (system == "armhf-linux" && self.settings.system == "aarch64-linux");
+        let local = goal.mode != 0 || (compatible && goal.drv.env.get("preferLocalBuild").is_some_and(|v| v == "1"));
+        let offer = !local && !goal.declined && self.settings.offload;
+        if !available && local_count != 0 && !offer { return Ok(Start::Wait(goal)); }
+        if let Some(start) = &goal.postponed {
+            if start.elapsed().as_secs() < self.settings.poll_seconds { return Ok(Start::Wait(goal)); }
+        }
+        goal.postponed = None;
+        if !goal.deferred.is_empty() {
+            if !running.is_empty() { return Ok(Start::Wait(goal)); }
+            for output in std::mem::take(&mut goal.deferred) {
+                if self.settings.debug { eprintln!("依赖已就绪，重新尝试下载替代项 {output}"); }
+                if let Err(error) = self.substitute(wire, &output, goal.mode == 1) {
+                    if !self.settings.fallback { return Err(error); }
+                }
+            }
+        }
+        goal.needed.clear();
+        let mut paths = goal.drv.selected(&[])?;
+        paths.sort_unstable();
+        let mut locks = Vec::new();
+        let mut used = HashSet::new();
+        for job in running {
+            if let Some(account) = &job.user { used.insert(account.uid); }
+            for out in job.goal.drv.outputs.values() {
+                if paths.contains(&out.path) { return Ok(Start::Wait(goal)); }
+            }
+        }
+        for path in &paths {
+            let Some(lock) = locks::try_output(path)? else { return Ok(Start::Wait(goal)) };
+            locks.push(lock);
+            if !self.sound(path, goal.mode == 1)? {
+                goal.needed.insert(path.clone());
+                if self.settings.cache_failures && self.db.failed(path)? {
+                    return Err(Failure { status: 100, message: format!("builder for `{path}' failed previously (cached)") });
+                }
+            }
+        }
+        if goal.needed.is_empty() && goal.mode != 2 { return Ok(Start::Reused); }
+        let inputs = self.inputs(&goal.drv)?;
+        if offer {
+            match self.offer(wire, &goal, &inputs, available)? {
+                Offer::Declined => goal.declined = true,
+                Offer::Postponed => {
+                    goal.postponed = Some(std::time::Instant::now());
+                    return Ok(Start::Wait(goal));
+                }
+                Offer::Accepted(run) => {
+                    return Ok(Start::Running(Job { goal, inputs, run, locks, user: None, previous: BTreeMap::new(), round: 1 }));
+                }
+            }
+        }
+        if self.settings.jobs == 0 && !local { return Err("no build machines available and local builds disabled".into()); }
+        if !available && local_count != 0 { return Ok(Start::Wait(goal)); }
+        let user = match Account::reserve(&self.settings, &used) {
+            Ok(user) => user,
+            Err(_) if !used.is_empty() => return Ok(Start::Wait(goal)),
+            Err(error) => return Err(error),
+        };
+        let run = Running::launch(self, wire, &goal, user.as_ref(), &inputs)?;
+        Ok(Start::Running(Job { goal, inputs, run, locks, user, previous: BTreeMap::new(), round: 1 }))
+    }
+
+    #[unconfined]
+    pub fn build(&mut self, wire: &mut Wire, targets: Vec<String>, mode: u32) -> Fallible<()> {
+        let mut plan = self.plan(wire, targets, mode)?;
+        let mut running: Vec<Job> = Vec::new();
+        while plan.pending() || !running.is_empty() {
+            let mut local_count = running.iter().filter(|job| matches!(&job.run.location, Location::Local(_))).count();
+            for _ in 0..plan.queue.ready.len() {
+                if !self.settings.offload && local_count >= self.settings.jobs.max(1) as usize { break; }
+                let Some(goal) = plan.next() else { break };
+                let name = goal.file.clone();
+                match self.start(wire, goal, &running, local_count) {
+                    Ok(Start::Wait(goal)) => plan.retry(goal),
+                    Ok(Start::Reused) => plan.queue.finish(&name, true),
+                    Ok(Start::Running(job)) => {
+                        if matches!(&job.run.location, Location::Local(_)) {
+                            local_count = local_count.saturating_add(1);
+                        }
+                        running.push(job);
+                    }
+                    Err(error) => {
+                        plan.reject(wire, &name, error, self.settings.keep_going)?;
+                    }
+                }
+            }
+            if running.is_empty() {
+                if !plan.pending() { break; }
+                if plan.queue.ready.is_empty() { return Err("cycle in derivation dependencies".into()); }
+                wire.wait(&[], 50)?;
+                continue;
+            }
+            let mut fds = Vec::new();
+            for job in &running {
+                if let Location::Remote(Some(messages)) = &job.run.location {
+                    fds.push(messages.get_ref().as_raw_fd());
+                }
+                if !job.run.eof { fds.push(job.run.output.as_raw_fd()); }
+            }
+            let ready = wire.wait(&fds, if fds.len() == running.len() { 200 } else { 10 })?;
+            let mut next = Vec::new();
+            for mut job in running {
+                let result = match job.run.progress(ready, &self.settings, wire) {
+                    Ok(true) => job.done(self, wire),
+                    other => other,
+                };
+                match result {
+                    Ok(false) => next.push(job),
+                    Ok(true) => plan.queue.finish(&job.goal.file, true),
+                    Err(mut error) => {
+                        job.failure(self, wire, &error)?;
+                        if error.status == 100 && job.goal.drv.fixed().is_some() { error.status = 1; }
+                        plan.reject(wire, &job.goal.file, error, self.settings.keep_going)?;
+                    }
+                }
+            }
+            running = next;
+            if running.len() > 1 { running.rotate_left(1); }
+        }
+        if let Some(error) = plan.error { return Err(error); }
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+enum Offer {
+    Declined,
+    Postponed,
+    Accepted(Running),
+}
+
+impl Store {
+    #[unconfined]
+    fn offer(&mut self, wire: &mut Wire, goal: &Goal, inputs: &[String], available: bool) -> Fallible<Offer> {
+        let mut agent = match self.hook.take() {
+            Some(agent) => agent,
+            None => {
+                let trace = if self.settings.trace { "1" } else { "0" };
+                Agent::new(&self.settings, &["offload", &self.settings.system, &self.settings.silent.to_string(),
+                    trace, &self.settings.timeout.to_string()])?
+            }
+        };
+        let mut features = Vec::new();
+        if let Some(required) = goal.drv.env.get("requiredSystemFeatures") {
+            for feature in required.split_ascii_whitespace() {
+                if !paths::valid_name(feature) { return Err("invalid required system feature".into()); }
+                features.push(feature);
+            }
+        }
+        if !paths::valid_name(&goal.drv.system) { return Err("invalid system name".into()); }
+        let local = if available { 1 } else { 0 };
+        agent.write(format!("{local} {} {} {}", goal.drv.system, goal.file, features.join(",")).as_bytes())?;
+        loop {
+            let line = agent.line(wire)?;
+            match line.as_str() {
+                "# accept" => break,
+                "# decline" | "# postpone" => {
+                    self.hook = Some(agent);
+                    return Ok(if line == "# decline" { Offer::Declined } else { Offer::Postponed });
+                }
+                _ if line.starts_with("# ") => return Err(format!("bad hook reply `{line}'").into()),
+                _ => wire.log(format!("{line}\n").as_bytes())?,
+            }
+        }
+        let mut closure = self.closure(vec![goal.file.clone()])?;
+        closure.extend(inputs.iter().cloned());
+        let items: Vec<String> = closure.into_iter().collect();
+        let mut missing = Vec::new();
+        for out in goal.drv.outputs.values() {
+            if goal.needed.contains(&out.path) { missing.push(out.path.clone()); }
+        }
+        agent.write(items.join(" ").as_bytes())?;
+        agent.write(missing.join(" ").as_bytes())?;
+        drop(agent.send);
+        let log = Log::open(&self.settings, &goal.file)?;
+        if self.settings.trace {
+            wire.log(format!("@ build-started {} - {} {} {}\n", goal.file, goal.drv.system, log.path, agent.child.pid).as_bytes())?;
+        }
+        let run = Running {
+            child: agent.child, output: agent.other, eof: false, completion: Completion::Pending, log,
+            location: Location::Remote(Some(agent.receive)), network: None,
+            layout: Layout { outputs: Vec::new(), redirects: Vec::new() },
+        };
+        Ok(Offer::Accepted(run))
+    }
+}

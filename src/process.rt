@@ -1,0 +1,225 @@
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write, pipe};
+use std::os::fd::AsRawFd;
+use crate::{checked, ffi, Fallible, config::Settings, wire::Wire};
+
+pub struct Child {
+    pub pid: i32,
+    observed: bool,
+    ended: bool,
+}
+
+impl Child {
+    pub fn finished(&mut self) -> Fallible<bool> {
+        if self.ended || self.pid <= 1 { return Err("构建进程标识无效".into()); }
+        if !self.observed && checked(ffi::guix_exited(self.pid), "检查构建进程")? != 0 {
+            self.observed = true;
+            ffi::kill(self.pid.saturating_neg(), 9);
+        }
+        Ok(self.observed)
+    }
+
+    pub fn wait(&mut self, block: bool) -> Fallible<Option<i32>> {
+        if self.ended { return Err("子进程已回收".into()); }
+        let mut status = 0;
+        if checked(ffi::guix_wait(self.pid, &mut status, block), "等待子进程")? == 0 {
+            return Ok(None);
+        }
+        self.ended = true;
+        Ok(Some(status))
+    }
+
+    pub fn detach(mut self) {
+        self.ended = true;
+    }
+
+    pub fn terminate(&mut self) {
+        if !self.ended && self.pid > 1 {
+            if ffi::kill(self.pid.saturating_neg(), 9) < 0 { ffi::kill(self.pid, 9); }
+            let _ = self.wait(true);
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) { self.terminate(); }
+}
+
+#[unconfined]
+pub fn fork() -> Fallible<Option<Child>> {
+    let parent = ffi::getpid();
+    let pid = ffi::fork();
+    if pid < 0 { return Err("创建子进程失败".into()); }
+    if pid == 0 {
+        if ffi::guix_death_signal(9) < 0 || ffi::getppid() != parent || ffi::setsid() < 0 {
+            ffi::_exit(126);
+        }
+        return Ok(None);
+    }
+    Ok(Some(Child { pid, observed: false, ended: false }))
+}
+
+#[unconfined]
+pub fn finish(result: Fallible<()>) -> ! {
+    if let Err(error) = result { eprintln!("启动进程失败: {}", error.message); }
+    ffi::_exit(127)
+}
+
+#[unconfined]
+pub fn find(command: &str) -> Fallible<Option<String>> {
+    if command.starts_with('/') {
+        return Ok(if std::fs::exists(command)? { Some(command.to_string()) } else { None });
+    }
+    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
+        if !dir.starts_with('/') { continue; }
+        let candidate = format!("{dir}/{command}");
+        if std::fs::exists(&candidate)? { return Ok(Some(candidate)); }
+    }
+    Ok(None)
+}
+
+pub fn environment() -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) {
+            vars.insert(key, value);
+        }
+    }
+    vars.remove("LISTEN_PID");
+    vars.remove("LISTEN_FDS");
+    vars.remove("LISTEN_FDNAMES");
+    vars
+}
+
+#[never_panics]
+fn append(out: &mut Vec<u8>, text: &str) -> Fallible<()> {
+    if text.contains('\0') { return Err("参数包含空字节".into()); }
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+#[unconfined]
+pub fn exec(path: &str, args: &[String], env: &BTreeMap<String, String>) -> Fallible<()> {
+    let mut arguments = Vec::new();
+    let mut variables = Vec::new();
+    for arg in args { append(&mut arguments, arg)?; }
+    for (key, value) in env {
+        if key.contains('=') { return Err("环境变量名不能包含等号".into()); }
+        append(&mut variables, &format!("{key}={value}"))?;
+    }
+    checked(ffi::guix_restore_affinity(), "恢复 CPU 亲和性")?;
+    let ambient = ffi::guix_clear_ambient();
+    if ambient != -22 { checked(ambient, "清除辅助进程继承的环境能力")?; }
+    checked(ffi::guix_default_signals(), "复位信号")?;
+    checked(ffi::guix_exec(path.as_bytes(), &arguments, &variables), &format!("执行 {path}"))?;
+    Ok(())
+}
+
+pub fn redirect(input: i32, output: i32, error: i32, extra: Option<i32>) -> Fallible<()> {
+    checked(ffi::guix_cloexec(3), "关闭继承描述符")?;
+    checked(ffi::guix_dup(input, 0), "连接标准输入")?;
+    checked(ffi::guix_dup(output, 1), "连接标准输出")?;
+    checked(ffi::guix_dup(error, 2), "连接诊断输出")?;
+    if let Some(fd) = extra { checked(ffi::guix_dup(fd, 4), "连接辅助通道")?; }
+    Ok(())
+}
+
+#[derive(Drop)]
+pub struct Agent {
+    pub child: Child,
+    pub send: PipeWriter,
+    pub receive: BufReader<PipeReader>,
+    pub other: PipeReader,
+    closed: bool,
+    line: Vec<u8>,
+}
+
+impl Agent {
+    #[unconfined]
+    pub fn new(settings: &Settings, args: &[&str]) -> Fallible<Agent> {
+        let mut argv = vec![settings.guix.clone()];
+        for &arg in args { argv.push(arg.to_string()); }
+        let mut env = environment();
+        if let Some(socket) = settings.listen.iter().find(|address| address.starts_with('/')) {
+            env.insert("GUIX_DAEMON_SOCKET".to_string(), socket.clone());
+        }
+        let dedup = if settings.deduplicate { "yes" } else { "no" };
+        env.insert("_NIX_OPTIONS".to_string(), format!("{}deduplicate={dedup}\n", settings.pack()?));
+        let (input, send) = pipe()?;
+        let (read, output) = pipe()?;
+        let (logs, extra) = pipe()?;
+        let command = args.first().copied().unwrap_or("");
+        if settings.debug { eprintln!("正在启动 Guix 辅助进程 {command}"); }
+        let Some(child) = fork()? else {
+            let err = if command == "authenticate" || command == "gc" { 2 } else { output.as_raw_fd() };
+            let result = redirect(input.as_raw_fd(), output.as_raw_fd(), err, Some(extra.as_raw_fd()));
+            if let Err(error) = result { finish(Err(error)); }
+            finish(exec(&settings.guix, &argv, &env));
+        };
+        let (reply, other) = if command == "substitute" { (logs, read) } else { (read, logs) };
+        Ok(Agent { child, send, receive: BufReader::new(reply), other, closed: false, line: Vec::new() })
+    }
+
+    #[unconfined]
+    pub fn write(&mut self, bytes: &[u8]) -> Fallible<()> {
+        self.send.write_all(bytes)?;
+        self.send.write_all(b"\n")?;
+        self.send.flush()?;
+        Ok(())
+    }
+
+    pub fn descriptors(&self, fds: &mut Vec<i32>) {
+        if !self.closed { fds.push(self.other.as_raw_fd()); }
+        fds.push(self.receive.get_ref().as_raw_fd());
+    }
+
+    pub fn ready(&self, fd: i32) -> bool {
+        !self.receive.buffer().is_empty() || self.receive.get_ref().as_raw_fd() == fd ||
+            (!self.closed && self.other.as_raw_fd() == fd)
+    }
+
+    #[unconfined]
+    pub fn progress(&mut self, wire: &mut Wire, fd: i32) -> Fallible<Option<String>> {
+        if fd == self.other.as_raw_fd() {
+            let mut buffer = [0u8; 8192];
+            let n = self.other.read(&mut buffer)?;
+            if n == 0 { self.closed = true; }
+            else { wire.log(buffer.get(..n).ok_or("辅助进程日志长度无效")?)?; }
+            return Ok(None);
+        }
+        let bytes = self.receive.fill_buf()?;
+        if bytes.is_empty() { return Err("unexpected end-of-file from Guix helper".into()); }
+        let len = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+        let done = len < bytes.len();
+        self.line.extend_from_slice(bytes.get(..len).ok_or("辅助进程回复长度无效")?);
+        self.receive.consume(len.saturating_add(if done { 1 } else { 0 }));
+        if self.line.len() > 16_777_216 { return Err("辅助进程回复过长".into()); }
+        if !done { return Ok(None); }
+        let text = std::mem::take(&mut self.line);
+        Ok(Some(String::from_utf8(text).map_err(|_| "辅助进程回复编码无效")?))
+    }
+
+    #[unconfined]
+    pub fn line(&mut self, wire: &mut Wire) -> Fallible<String> {
+        loop {
+            let fd = if self.receive.buffer().is_empty() {
+                let mut fds = Vec::new();
+                self.descriptors(&mut fds);
+                wire.wait(&fds, -1)?
+            } else { self.receive.get_ref().as_raw_fd() };
+            if let Some(line) = self.progress(wire, fd)? { return Ok(line); }
+        }
+    }
+}
+
+#[unconfined]
+pub fn discover(settings: &Settings) -> Fallible<()> {
+    let Some(child) = fork()? else {
+        let args = ["guix".to_string(), "discover".to_string()];
+        finish(exec(&settings.guix, &args, &environment()));
+    };
+    if settings.debug { eprintln!("启动本地替代源发现进程 {}", child.pid); }
+    child.detach();
+    Ok(())
+}

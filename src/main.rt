@@ -1,0 +1,83 @@
+#![targets("x86_64-linux")]
+
+mod config;
+mod ffi;
+mod nar;
+mod files;
+mod locks;
+mod db;
+mod gc;
+mod log;
+mod plan;
+mod build;
+mod isolation;
+mod identity;
+mod maintenance;
+mod derivation;
+mod paths;
+mod net;
+mod wire;
+mod store;
+mod protocol;
+mod transfer;
+mod substitute;
+mod process;
+
+#[derive(Drop, Debug)]
+pub struct Failure {
+    pub message: String,
+    pub status: u32,
+}
+
+pub type Fallible<T> = Result<T, Failure>;
+
+impl From<String> for Failure {
+    #[never_panics]
+    fn from(message: String) -> Failure {
+        Failure { message, status: 1 }
+    }
+}
+
+impl From<&str> for Failure {
+    #[never_panics]
+    fn from(message: &str) -> Failure {
+        message.to_string().into()
+    }
+}
+
+impl From<std::io::Error> for Failure {
+    #[never_panics]
+    fn from(error: std::io::Error) -> Failure {
+        error.to_string().into()
+    }
+}
+
+#[never_panics]
+fn checked(result: i32, operation: &str) -> Fallible<i32> {
+    if result < 0 {
+        let error = std::io::Error::from_raw_os_error(result.saturating_neg());
+        Err(format!("{operation}: {error}").into())
+    } else {
+        Ok(result)
+    }
+}
+
+#[unconfined]
+fn run() -> Fallible<()> {
+    let Some(settings) = config::parse()? else { return Ok(()) };
+    if !ffi::guix_init() {
+        return Err("无法初始化 libgcrypt".into());
+    }
+    net::serve(settings)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("guix-daemon: 服务或会话运行失败，{}", error.message);
+            1
+        }
+    }
+}

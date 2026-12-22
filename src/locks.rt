@@ -1,0 +1,118 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use crate::{checked, ffi, Fallible};
+
+pub const SHARED: i16 = 0;
+pub const EXCLUSIVE: i16 = 1;
+pub const RELEASE: i16 = 2;
+
+#[unconfined]
+pub fn open(path: &str, create: bool) -> Fallible<File> {
+    let file = OpenOptions::new().read(true).write(true).create(create)
+        .mode(0o600).custom_flags(0o400000).open(path)?;
+    if !file.metadata()?.is_file() { return Err(format!("锁文件无效 {path}").into()); }
+    Ok(file)
+}
+
+pub fn lock(file: &File, kind: i16) -> Fallible<()> {
+    checked(ffi::guix_lock(file.as_raw_fd(), kind, true), "锁定文件")?;
+    Ok(())
+}
+
+pub fn attempt(file: &File, kind: i16) -> Fallible<bool> {
+    let rc = ffi::guix_lock(file.as_raw_fd(), kind, false);
+    if rc == -11 || rc == -13 { return Ok(false); }
+    checked(rc, "尝试锁定文件")?;
+    Ok(true)
+}
+
+#[unconfined]
+pub fn acquire(path: &str, kind: i16) -> Fallible<File> {
+    let file = open(path, true)?;
+    lock(&file, kind)?;
+    Ok(file)
+}
+
+#[unconfined]
+pub fn gc(state: &str, kind: i16) -> Fallible<File> {
+    acquire(&format!("{state}/gc.lock"), kind)
+}
+
+pub struct OutputLock {
+    path: String,
+    file: File,
+}
+
+impl OutputLock {
+    #[never_panics]
+    pub fn holds(&self, path: &str) -> bool {
+        self.path.strip_suffix(".lock") == Some(path)
+    }
+}
+
+impl Drop for OutputLock {
+    #[unconfined]
+    fn drop(&mut self) {
+        if fs::remove_file(&self.path).is_ok() {
+            let _ = self.file.write_all(b"d");
+        }
+    }
+}
+
+#[unconfined]
+pub fn output(path: &str) -> Fallible<OutputLock> {
+    let path = format!("{path}.lock");
+    loop {
+        let file = acquire(&path, EXCLUSIVE)?;
+        if file.metadata()?.nlink() != 0 {
+            return Ok(OutputLock { path, file });
+        }
+    }
+}
+
+pub struct Roots {
+    file: File,
+    path: String,
+    seen: std::collections::HashSet<String>,
+}
+
+impl Roots {
+    #[unconfined]
+    pub fn new(state: &str) -> Fallible<Roots> {
+        let _guard = gc(state, SHARED)?;
+        let path = format!("{state}/temproots/{}", ffi::getpid());
+        let _ = fs::remove_file(&path);
+        let file = acquire(&path, SHARED)?;
+        Ok(Roots { file, path, seen: std::collections::HashSet::new() })
+    }
+
+    #[unconfined]
+    pub fn add(&mut self, path: &str) -> Fallible<()> {
+        if self.seen.contains(path) { return Ok(()); }
+        lock(&self.file, EXCLUSIVE)?;
+        let result = self.file.write_all(format!("{path}\0").as_bytes());
+        lock(&self.file, SHARED)?;
+        result?;
+        self.seen.insert(path.to_string());
+        Ok(())
+    }
+}
+
+impl Drop for Roots {
+    #[unconfined]
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[unconfined]
+pub fn try_output(path: &str) -> Fallible<Option<OutputLock>> {
+    let path = format!("{path}.lock");
+    loop {
+        let file = open(&path, true)?;
+        if !attempt(&file, EXCLUSIVE)? { return Ok(None); }
+        if file.metadata()?.nlink() != 0 { return Ok(Some(OutputLock { path, file })); }
+    }
+}

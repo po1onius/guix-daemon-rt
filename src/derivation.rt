@@ -1,0 +1,294 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use crate::{paths, Fallible, store::Store};
+
+#[derive(Drop, Clone)]
+pub struct Output {
+    pub path: String,
+    pub algorithm: String,
+    pub digest: String,
+}
+
+#[derive(Drop, Clone)]
+pub struct Derivation {
+    pub outputs: BTreeMap<String, Output>,
+    pub inputs: BTreeMap<String, Vec<String>>,
+    pub sources: Vec<String>,
+    pub system: String,
+    pub builder: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Drop)]
+struct Parser<'a> {
+    rest: &'a str,
+}
+
+impl Parser<'_> {
+    #[never_panics]
+    fn expect(&mut self, token: &str) -> Fallible<()> {
+        self.rest = self.rest.strip_prefix(token).ok_or_else(|| format!("expected `{token}'"))?;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn string(&mut self) -> Fallible<String> {
+        self.expect("\"")?;
+        let mut value = String::new();
+        let mut escaped = false;
+        let mut text = self.rest.chars();
+        while let Some(c) = text.next() {
+            if c == '\0' { return Err("embedded null in derivation".into()); }
+            if escaped {
+                value.push(match c { 'n' => '\n', 'r' => '\r', 't' => '\t', _ => c });
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                self.rest = text.as_str();
+                return Ok(value);
+            } else {
+                value.push(c);
+            }
+        }
+        Err("unterminated derivation string".into())
+    }
+
+    #[never_panics]
+    fn more(&mut self, first: bool) -> Fallible<bool> {
+        if let Some(rest) = self.rest.strip_prefix(']') {
+            self.rest = rest;
+            return Ok(false);
+        }
+        if !first { self.expect(",")?; }
+        Ok(true)
+    }
+
+    #[never_panics]
+    fn strings(&mut self, set: bool) -> Fallible<Vec<String>> {
+        self.expect("[")?;
+        let mut items = Vec::new();
+        while self.more(items.is_empty())? { items.push(self.string()?); }
+        if set {
+            items.sort_unstable();
+            items.dedup();
+        }
+        Ok(items)
+    }
+
+    #[never_panics]
+    fn parse(&mut self, store: &str) -> Fallible<Derivation> {
+        self.expect("Derive([")?;
+        let mut outputs = BTreeMap::new();
+        while self.more(outputs.is_empty())? {
+            self.expect("(")?;
+            let id = self.string()?;
+            if !paths::valid_name(&id) { return Err("invalid output name".into()); }
+            self.expect(",")?;
+            let path = self.string()?;
+            paths::validate(store, &path)?;
+            self.expect(",")?;
+            let algorithm = self.string()?;
+            self.expect(",")?;
+            let digest = self.string()?;
+            self.expect(")")?;
+            if outputs.insert(id, Output { path, algorithm, digest }).is_some() {
+                return Err("duplicate derivation output".into());
+            }
+        }
+        self.expect(",[")?;
+        let mut inputs = BTreeMap::new();
+        while self.more(inputs.is_empty())? {
+            self.expect("(")?;
+            let drv = self.string()?;
+            paths::validate(store, &drv)?;
+            if !drv.ends_with(".drv") { return Err("input is not a derivation".into()); }
+            self.expect(",")?;
+            let wanted = self.strings(true)?;
+            for id in &wanted {
+                if !paths::valid_name(id) { return Err("invalid requested output".into()); }
+            }
+            inputs.insert(drv, wanted);
+            self.expect(")")?;
+        }
+        self.expect(",")?;
+        let sources = self.strings(true)?;
+        for source in &sources { paths::validate(store, source)?; }
+        self.expect(",")?;
+        let system = self.string()?;
+        self.expect(",")?;
+        let builder = self.string()?;
+        self.expect(",")?;
+        let args = self.strings(false)?;
+        self.expect(",[")?;
+        let mut env = BTreeMap::new();
+        while self.more(env.is_empty())? {
+            self.expect("(")?;
+            let key = self.string()?;
+            if key.is_empty() || key.contains('=') { return Err("invalid environment variable name".into()); }
+            self.expect(",")?;
+            env.insert(key, self.string()?);
+            self.expect(")")?;
+        }
+        self.expect(")")?;
+        if !self.rest.trim().is_empty() { return Err("trailing data in derivation".into()); }
+        Ok(Derivation { outputs, inputs, sources, system, builder, args, env })
+    }
+}
+
+#[never_panics]
+fn quote(text: &str) -> String {
+    let mut out = String::new();
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[never_panics]
+fn sequence(items: &[String]) -> String {
+    let mut result = "[".to_string();
+    for (i, item) in items.iter().enumerate() {
+        if i != 0 { result.push(','); }
+        result.push_str(&quote(item));
+    }
+    result.push(']');
+    result
+}
+
+impl Derivation {
+    #[unconfined]
+    pub fn read(store: &str, file: &str) -> Fallible<Derivation> {
+        paths::validate(store, file)?;
+        if !fs::symlink_metadata(file)?.is_file() { return Err(format!("invalid derivation file `{file}'").into()); }
+        let text = fs::read_to_string(file)?;
+        Parser { rest: &text }.parse(store).map_err(|error| format!("error parsing derivation `{file}': {}", error.message).into())
+    }
+
+    #[never_panics]
+    pub fn fixed(&self) -> Option<&Output> {
+        if self.outputs.len() != 1 { return None; }
+        let output = self.outputs.get("out")?;
+        if output.digest.is_empty() { None } else { Some(output) }
+    }
+
+    #[never_panics]
+    pub fn selected(&self, wanted: &[String]) -> Fallible<Vec<String>> {
+        if wanted.is_empty() {
+            return Ok(self.outputs.values().map(|out| out.path.clone()).collect());
+        }
+        let mut paths = Vec::new();
+        for id in wanted {
+            let output = self.outputs.get(id).ok_or_else(|| format!("derivation has no output named `{id}'"))?;
+            paths.push(output.path.clone());
+        }
+        Ok(paths)
+    }
+
+    fn modulo(&self, memo: &BTreeMap<String, String>, mask: bool) -> Fallible<String> {
+        if let Some(output) = self.fixed() {
+            let key = format!("fixed:out:{}:{}:{}", output.algorithm, output.digest, output.path);
+            return paths::sha256(key.as_bytes());
+        }
+        let mut inputs = BTreeMap::new();
+        for (path, names) in &self.inputs {
+            let hash = memo.get(path).ok_or_else(|| format!("missing input derivation `{path}'"))?;
+            inputs.insert(hash.as_str(), names);
+        }
+        let mut text = "Derive([".to_string();
+        for (i, (id, out)) in self.outputs.iter().enumerate() {
+            if i != 0 { text.push(','); }
+            let path = if mask { "" } else { out.path.as_str() };
+            text.push_str(&format!("({},{},{},{})", quote(id), quote(path), quote(&out.algorithm), quote(&out.digest)));
+        }
+        text.push_str("],[");
+        for (i, (hash, names)) in inputs.iter().enumerate() {
+            if i != 0 { text.push(','); }
+            text.push_str(&format!("({},{})", quote(hash), sequence(names)));
+        }
+        text.push_str(&format!("],{},{},{},{},[", sequence(&self.sources), quote(&self.system), quote(&self.builder), sequence(&self.args)));
+        for (i, (key, value)) in self.env.iter().enumerate() {
+            if i != 0 { text.push(','); }
+            let text_value = if mask && self.outputs.contains_key(key) { "" } else { value.as_str() };
+            text.push_str(&format!("({},{})", quote(key), quote(text_value)));
+        }
+        text.push_str("])");
+        paths::sha256(text.as_bytes())
+    }
+}
+
+#[derive(Drop)]
+enum Visit {
+    Read(String),
+    Finish(String, Derivation),
+}
+
+impl Store {
+    #[unconfined]
+    fn input_hashes(&mut self, drv: &Derivation) -> Fallible<()> {
+        let mut stack = Vec::new();
+        let mut active = HashSet::new();
+        for file in drv.inputs.keys() { stack.push(Visit::Read(file.clone())); }
+        while let Some(visit) = stack.pop() {
+            match visit {
+                Visit::Read(path) => {
+                    if self.hashes.contains_key(&path) { continue; }
+                    if !active.insert(path.clone()) { return Err("cycle in derivation inputs".into()); }
+                    self.db.require(&path)?;
+                    let input = Derivation::read(&self.settings.store, &path)?;
+                    let deps: Vec<String> = input.inputs.keys().cloned().collect();
+                    stack.push(Visit::Finish(path, input));
+                    for dep in deps { stack.push(Visit::Read(dep)); }
+                }
+                Visit::Finish(path, drv) => {
+                    active.remove(&path);
+                    self.hashes.insert(path, drv.modulo(&self.hashes, false)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn register_drv(&mut self, path: &str) -> Fallible<()> {
+        let drv = Derivation::read(&self.settings.store, path)?;
+        let name = paths::name(&self.settings.store, path).and_then(|s| s.strip_suffix(".drv"))
+            .ok_or("invalid derivation path")?.to_string();
+        let fixed = drv.fixed();
+        let hash = if fixed.is_some() {
+            String::new()
+        } else {
+            self.input_hashes(&drv)?;
+            drv.modulo(&self.hashes, true)?
+        };
+        for (id, output) in &drv.outputs {
+            let expected = if let Some(out) = fixed {
+                let algorithm = out.algorithm.strip_prefix("r:").unwrap_or(out.algorithm.as_str());
+                let sample = paths::hash(algorithm, b"")?;
+                if out.digest.len() != sample.len().saturating_mul(2) || !out.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("invalid {algorithm} hash '{}' ({} bytes but expected {})", out.digest, out.digest.len() / 2, sample.len()).into());
+                }
+                paths::fixed(&self.settings.store, out.algorithm.starts_with("r:"), algorithm, &out.digest, &name)?
+            } else {
+                let suffix = if id == "out" { name.clone() } else { format!("{name}-{id}") };
+                paths::make(&self.settings.store, &format!("output:{id}"), &hash, &suffix)?
+            };
+            if output.path != expected || drv.env.get(id) != Some(&expected) {
+                return Err(format!("derivation `{path}' has incorrect output `{}', should be `{expected}'", output.path).into());
+            }
+            self.db.run("INSERT OR REPLACE INTO DerivationOutputs(drv,id,path) VALUES((SELECT id FROM ValidPaths WHERE path=?),?,?)", &[path, id, &output.path])?;
+        }
+        self.hashes.insert(path.to_string(), drv.modulo(&self.hashes, false)?);
+        Ok(())
+    }
+}
