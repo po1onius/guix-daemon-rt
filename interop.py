@@ -194,6 +194,51 @@ class InteropTests(DaemonBase):
         new.call(35, word(1) + word(0))
         new.assert_word(0)
 
+    def test_guix_directory_roundtrip(self):
+        tree = self.top / "tree"
+        (tree / "bin").mkdir(parents=True)
+        (tree / "empty").mkdir()
+        payload = bytes(range(256)) * 257 + b"end"
+        (tree / "bin/tool").write_bytes(payload)
+        (tree / "bin/tool").chmod(0o755)
+        (tree / "data").write_bytes(payload)
+        (tree / "link").symlink_to("bin/tool")
+        (tree / "dangling").symlink_to("missing")
+        script = self.top / "add.scm"
+        script.write_text("""(use-modules (guix store))
+(with-store store
+  (display (add-to-store store "tree" #t "sha256" (cadr (command-line)))))
+""")
+        guix = self.env["GUIX"]
+        expected = subprocess.check_output([guix, "hash", "-S", "nar", "-f", "hex", tree],
+                                           env=self.env, text=True, timeout=30).strip()
+        path = store_path(self.store, "source", expected, "tree")
+
+        def roundtrip(daemon):
+            c, server = self.server(daemon)
+            added = subprocess.check_output([guix, "repl", script, tree], env=self.env,
+                                            text=True, timeout=30).strip()
+            self.assertEqual(added, path)
+            item = Path(path)
+            self.assertTrue((item / "empty").is_dir())
+            self.assertEqual(os.readlink(item / "link"), "bin/tool")
+            self.assertEqual(os.readlink(item / "dangling"), "missing")
+            self.assertEqual((item / "link").read_bytes(), payload)
+            self.assertEqual((item / "data").read_bytes(), payload)
+            self.assertEqual((item / "bin/tool").stat().st_mode & 0o777, 0o555)
+            self.assertEqual((item / "data").stat().st_mode & 0o777, 0o444)
+            c.call(4, blob(path))
+            self.assertEqual(c.text(), expected)
+            archive = c.call(16, blob(path) + word(0))
+            c.assert_word(1)
+            self.assertEqual(c.gc(3, [path]), [path])
+            self.assertFalse(item.exists())
+            c.close()
+            self.stop(server)
+            return archive
+
+        self.assertEqual(roundtrip(REFERENCE), roundtrip(DAEMON))
+
     def test_builtin_git_download(self):
         directory = self.top / "git"
         directory.mkdir()

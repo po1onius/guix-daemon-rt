@@ -11,6 +11,8 @@ import unittest
 from test_support import static_program
 from tests import DAEMON, Client, DaemonBase, ProtocolError, digest, nar, store_path, strings, word
 
+HAS_TUN = Path("/dev/net/tun").exists()
+
 
 class LinuxTests(DaemonBase):
     def tools(self, *flags):
@@ -185,7 +187,7 @@ exit 37
 
     def network(self, private):
         c = self.tools(*(["--isolate-host-loopback"] if private else []))
-        targets = [("literal", "127.0.0.1"), ("local", "localhost")]
+        targets = [("literal", "127.0.0.1"), ("local", "localhost"), ("gateway", "10.0.2.2")]
         if os.getenv("RATTLE_TEST_HOST_ALIAS"):
             targets.append(("alias", os.environ["RATTLE_TEST_HOST_ALIAS"]))
         if os.getenv("RATTLE_TEST_IPV6"):
@@ -197,9 +199,12 @@ exit 37
                 server.listen()
                 server.settimeout(25)
                 command = f"bb nc -w 5 {host} {port}"
-                if private:
-                    script = f'if {command}; then exit 3; else echo hello > "$out"; fi'
-                    self.fixed(c, "private-" + name, script)
+                if private or not HAS_TUN:
+                    interface = 'bb grep -q "tap0:" /proc/net/dev' if HAS_TUN else (
+                        'bb grep -q "lo:" /proc/net/dev && ! bb grep -q "tap0:" /proc/net/dev')
+                    script = f'''{interface} || exit 4
+if {command}; then exit 3; else echo hello > "$out"; fi'''
+                    self.fixed(c, ("private-" if private else "offline-") + name, script)
                     self.assertFalse(select.select([server], [], [], 0)[0])
                 else:
                     def respond():
@@ -212,11 +217,17 @@ exit 37
                     worker.join(timeout=5)
                     self.assertFalse(worker.is_alive())
 
+    @unittest.skipUnless(HAS_TUN, "宿主回环转发需要 /dev/net/tun")
     def test_host_loopback(self):
         self.network(False)
 
+    @unittest.skipUnless(HAS_TUN, "验证 slirp 回环隔离需要 /dev/net/tun")
     def test_isolated_loopback(self):
         self.network(True)
+
+    @unittest.skipIf(HAS_TUN, "仅在缺少 /dev/net/tun 时验证断网回退")
+    def test_missing_tun(self):
+        self.network(False)
 
 
 def read_retained(address, drv):

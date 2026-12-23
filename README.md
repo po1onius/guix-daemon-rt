@@ -136,15 +136,15 @@ make check-offload
 make check-system
 ```
 
-- `make check` 对安装后的 daemon 执行独立测试，检查协议、数据库、归档、构建、GC、并发和失败恢复。回归用例覆盖进程活动根、文件映射、签名授权、单地址和镜像下载、六种 NAR 编码、断连清理和并发暂存。相关用例将 `GUIX` 指向记录意外调用并报错的测试程序。
-- `make check-interop` 检查新旧实现共享存储、双向签名传输、服务切换、进程可见性、替代源、远程构建和并发 GC。测试会启动本地 `guix publish` 和 Git 服务，检查签名缓存的授权变化、真实发布格式、指定提交、标签和递归子模块。测试期间在临时目录生成签名密钥。临时目录有至少 5 GiB 可用空间时，运行 `RATTLE_TEST_LARGE=yes make check-interop` 可额外上传 4 GiB 加 7 字节并核对归档摘要、存储地址、SQLite 长度和 GC 释放量。
+- `make check` 对安装后的 daemon 执行独立测试，检查协议、数据库、归档、构建、GC、并发和失败恢复。回归用例覆盖进程活动根、文件映射、签名授权、单地址和镜像下载、六种 NAR 编码、断连清理、并发暂存、重复构建与 `--check` 的差异检测、多输出登记回滚、手动去重和 GC 的派生与输出保留策略。相关用例将 `GUIX` 指向记录意外调用并报错的测试程序。
+- `make check-interop` 检查新旧实现共享存储、双向签名传输、服务切换、进程可见性、替代源、远程构建和并发 GC。测试会启动本地 `guix publish` 和 Git 服务，检查签名缓存的授权变化、真实发布格式、指定提交、标签和递归子模块。测试通过 Guix 客户端分别上传含符号链接、空目录和可执行文件的目录树，对照 `guix hash` 并逐字节比较两版导出的归档。测试期间在临时目录生成签名密钥。临时目录有至少 5 GiB 可用空间时，运行 `RATTLE_TEST_LARGE=yes make check-interop` 可额外上传 4 GiB 加 7 字节并核对归档摘要、存储地址、SQLite 长度和 GC 释放量。
 - `make benchmark` 交替运行两种实现，分别测量开启和关闭去重时的平面及递归上传。报告 5 次耗时和会话峰值内存的中位数。内容、地址、摘要、权限和硬链接检查均在计时之外。
 - `make check-offload` 需要 OpenSSH、Guile-SSH、iproute2 和 util-linux。它使用私有网络、临时密钥和两座独立存储，验证真实 SSH 远程构建。
 - `make check-system` 通过 [system-tests.scm](system-tests.scm) 构建两份 Guix System 磁盘镜像，由 Shepherd 分别启动特权和无特权服务。每个 QEMU 客机使用两个虚拟 CPU 和 2 GiB 内存，从源码构建 hello、以不同用户安装、检查辅助组和只读 store，并通过 `/proc` 核对正在运行的可执行文件。此测试不切换宿主服务。
 
 ### Linux 隔离测试
 
-具备用户和挂载命名空间、`/dev/net/tun` 的专用测试机可运行 `make check-linux`。内置下载用例在传输期间检查输出文件的实际所有者，确认构建账户与登记后的所有者。未配置独立构建用户组的 root 服务必须在发送请求前拒绝内置下载。Linux 和 SSH 测试会自动从 Guix 包的输出中查找所需的静态程序。也可以通过 `RATTLE_TEST_BASH` 和 `RATTLE_TEST_BUSYBOX` 提供现成的可执行文件绝对路径。
+在具备用户和挂载命名空间的测试机上运行 `make check-linux`。内置下载用例在传输期间检查输出文件的实际所有者，确认构建账户与登记后的所有者。未配置独立构建用户组的 root 服务必须在发送请求前拒绝内置下载。有 `/dev/net/tun` 时，测试验证默认回环转发和启用 `--isolate-host-loopback` 后的隔离效果，包括直接访问 slirp 网关。缺少该设备时，测试只验证固定输出构建的断网回退，两个 slirp 网络用例会明确跳过。完整验证需要分别在有和没有该设备的环境中运行。Linux 和 SSH 测试会自动从 Guix 包的输出中查找所需的静态程序。也可以通过 `RATTLE_TEST_BASH` 和 `RATTLE_TEST_BUSYBOX` 提供现成的可执行文件绝对路径。
 
 | 环境变量 | 测试条件 |
 | --- | --- |

@@ -714,6 +714,53 @@ sys.stdin.readline()
         for path in items:
             self.assertEqual((self.top / Path(path).name).read_bytes(), data)
 
+    def test_optimize_store(self):
+        self.start("--disable-deduplication")
+        c = self.client()
+        data = bytes(range(256)) * 256
+        plain = Path(c.add("plain", data))
+        copy = Path(c.upload("copy", nar(data)))
+        executable = Path(c.upload("executable", nar(data, True)))
+        self.assertFalse(plain.samefile(copy))
+        for _ in range(2):
+            c.call(34)
+            c.assert_word(1)
+            self.assertTrue(plain.samefile(copy))
+            self.assertFalse(plain.samefile(executable))
+            self.assertEqual(plain.stat().st_nlink, 3)
+            self.assertEqual(executable.stat().st_nlink, 2)
+            for path, mode in ((plain, 0o444), (copy, 0o444), (executable, 0o555)):
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+                self.assertEqual(path.read_bytes(), data)
+            c.call(35, word(1) + word(0))
+            c.assert_word(0)
+        self.assertEqual(c.gc(3, [str(copy)]), [str(copy)])
+        self.assertEqual(plain.read_bytes(), data)
+        self.assertEqual(plain.stat().st_nlink, 2)
+
+    def test_gc_derivation_retention(self):
+        self.start("--disable-chroot")
+        c = self.client()
+        shell = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
+        drv, out = self.recipe(c, shell, "retention", 'echo ok > "$out"')
+        c.call(9, strings([drv]) + word(0))
+        c.assert_word(1)
+        root = self.top / "state/gcroots/keep"
+        all_paths = {shell, drv, out}
+        for target, option, enabled, expected in (
+            (out, "gc-keep-derivations", True, all_paths),
+            (out, "gc-keep-derivations", False, {out}),
+            (drv, "gc-keep-outputs", True, all_paths),
+            (drv, "gc-keep-outputs", False, {drv, shell}),
+        ):
+            with self.subTest(target=target, option=option, enabled=enabled):
+                root.symlink_to(target)
+                c.options([(option, str(enabled).lower())], substitutes=False)
+                self.assertEqual(set(c.gc(0)), expected)
+                self.assertEqual(set(c.gc(1)), all_paths - expected)
+                root.unlink()
+        self.assertEqual(set(c.gc(2)), all_paths)
+
     def test_gc_batches(self):
         self.start()
         c = self.client()
@@ -1130,6 +1177,60 @@ echo '# decline'
         self.assertEqual(Path(out).stat().st_ino, before)
         c.call(9, strings([drv]) + word(2))
         c.assert_word(1)
+
+    def test_multi_output_rollback(self):
+        self.start("--disable-chroot")
+        c = self.client()
+        shell = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
+        script = 'echo library > "$lib"; echo "$lib" > "$out"'
+        drv, lib, out = self.multi_output(c, shell, "atomic", script)
+        request = strings([drv]) + word(0)
+        with contextlib.closing(sqlite3.connect(self.top / "db/db.sqlite")) as db:
+            db.execute("""CREATE TRIGGER reject_second BEFORE INSERT ON ValidPaths
+                          WHEN EXISTS (SELECT 1 FROM ValidPaths WHERE deriver = NEW.deriver)
+                          BEGIN SELECT RAISE(ABORT, '拒绝登记第二个输出'); END""")
+            with self.assertRaisesRegex(ProtocolError, "拒绝登记第二个输出"):
+                c.call(9, request)
+            self.assertEqual(db.execute("SELECT path FROM ValidPaths WHERE deriver=?", (drv,)).fetchall(), [])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            db.execute("DROP TRIGGER reject_second")
+        for path in (lib, out):
+            self.assertFalse(Path(path).exists())
+            self.assertFalse(Path(path + ".lock").exists())
+        self.assertFalse(list(self.store.glob("tmp-*")))
+        c.call(9, request)
+        c.assert_word(1)
+        self.assertEqual(Path(lib).read_text(), "library\n")
+        self.assertEqual(Path(out).read_text(), lib + "\n")
+        c.call(5, blob(out))
+        self.assertEqual(c.items(), [lib])
+
+    def test_repeated_build_and_check(self):
+        self.start("--disable-chroot", "--rounds=2")
+        c = self.client()
+        shell = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
+        marker = self.top / "marker"
+        script = f'if [[ -e "{marker}" ]]; then echo second; else echo first; fi > "$out"; echo run >> "{marker}"'
+        drv, out = self.recipe(c, shell, "rounds", script)
+        with self.assertRaisesRegex(ProtocolError, "differs from previous round"):
+            c.call(9, strings([drv]) + word(0))
+        self.assertEqual(marker.read_text(), "run\nrun\n")
+        self.assertFalse(Path(out).exists())
+        c.call(1, blob(out))
+        c.assert_word(0)
+        c.call(9, strings([drv]) + word(0))
+        c.assert_word(1)
+        self.assertEqual(marker.read_text(), "run\n" * 4)
+        self.assertEqual(Path(out).read_text(), "second\n")
+        before = Path(out).stat().st_ino
+        marker.unlink()
+        with self.assertRaisesRegex(ProtocolError, "differs"):
+            c.call(9, strings([drv]) + word(2))
+        self.assertEqual(marker.read_text(), "run\n")
+        self.assertEqual(Path(out).stat().st_ino, before)
+        self.assertEqual(Path(out).read_text(), "second\n")
+        c.call(35, word(1) + word(0))
+        c.assert_word(0)
 
     def test_reference_boundaries(self):
         self.start("--disable-chroot")
