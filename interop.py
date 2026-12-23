@@ -545,6 +545,37 @@ class InteropTests(DaemonBase):
         c.call(3, blob(fresh))
         c.assert_word(0)
 
+        lookups = []
+
+        def cacheable(handler):
+            lookups.append(handler.path)
+            handler.send_response(200)
+            handler.send_header("Cache-Control", "public, max-age=120")
+            handler.send_header("Age", "60")
+            handler.send_header("Content-Length", str(len(original)))
+            handler.end_headers()
+            handler.wfile.write(original)
+
+        origin = self.http({info: cacheable})
+        c.options([("substitute-urls", origin)])
+        for _ in range(2):
+            c.call(3, blob(fresh))
+            c.assert_word(1)
+        self.assertEqual(lookups, [info])
+        entry, = (self.top / "cache").rglob(digest((origin + info).encode()))
+        cached = entry.read_bytes()
+        self.assertTrue(cached.endswith(original))
+        entry.write_bytes(cached.replace(b"NarSize: ", b"NarSize: 9"))
+        c.call(3, blob(fresh))
+        c.assert_word(1)
+        self.assertEqual(lookups, [info] * 2)
+        self.assertEqual(entry.read_bytes(), cached)
+        expired = time.time() - 90
+        os.utime(entry, (expired, expired))
+        c.call(3, blob(fresh))
+        c.assert_word(1)
+        self.assertEqual(lookups, [info] * 3)
+
     def test_restart(self):
         original, server = self.server(REFERENCE)
         shell = original.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))

@@ -345,17 +345,26 @@ class DaemonTests(DaemonBase):
             handler.send_header("Location", source.as_uri())
             handler.end_headers()
 
-        base = self.http({"/redirect": redirect, "/wrong": b"other"})
+        requests = []
+
+        def forbidden(handler):
+            requests.append(handler.path)
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(value)))
+            handler.end_headers()
+            handler.wfile.write(value)
+
+        base = self.http({"/redirect": redirect, "/wrong": b"other", "/valid": forbidden})
         self.forbid_guix()
         self.start()
         c = self.client()
         for name, url, options in (
                 ("local", source.as_uri(), {}),
                 ("redirect", base + "/redirect", {}),
-                ("list", [source.as_uri(), base + "/wrong"], {}),
+                ("list", [base + "/valid", source.as_uri()], {}),
                 ("wrong", base + "/wrong", {}),
                 ("git", source.as_uri(), {"commit": "main"}),
-                ("disabled", base + "/wrong", {"methods": "()"})):
+                ("disabled", base + "/valid", {"methods": "()"})):
             with self.subTest(name=name):
                 drv, out = self.builtin(c, name, url, value, **options)
                 with self.assertRaises(ProtocolError):
@@ -363,6 +372,35 @@ class DaemonTests(DaemonBase):
                 self.assertFalse(out.exists())
                 c.call(1, blob(str(out)))
                 c.assert_word(0)
+                self.assertEqual(requests, [])
+
+    def test_builtin_download_retry(self):
+        data = os.urandom(131073)
+        attempts = []
+
+        def interrupted(handler):
+            attempts.append(handler.path)
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data[:65536] if len(attempts) == 1 else data)
+
+        base = self.http({"/source": interrupted})
+        self.forbid_guix()
+        self.start()
+        c = self.client()
+        c.options(substitutes=False)
+        drv, out = self.builtin(c, "retry", base + "/source", data)
+        with self.assertRaises(ProtocolError):
+            c.call(9, strings([drv]) + word(0))
+        self.assertFalse(out.exists())
+        self.assertFalse(Path(str(out) + ".lock").exists())
+        c.call(1, blob(str(out)))
+        c.assert_word(0)
+        c.call(9, strings([drv]) + word(0))
+        c.assert_word(1)
+        self.assertEqual(out.read_bytes(), data)
+        self.assertEqual(attempts, ["/source", "/source"])
 
     def test_command_line(self):
         for arguments, prefix in ((["--help"], b"Usage: guix-daemon"),
@@ -419,6 +457,15 @@ class DaemonTests(DaemonBase):
             c.call(16, blob(path) + word(1))
         key.unlink()
         real.rename(key)
+        other = self.top / "other"
+        other.mkdir()
+        setup_signing(shutil.which("guix"), other)
+        public = config / "signing-key.pub"
+        original = public.rename(config / "public")
+        (other / public.name).rename(public)
+        with self.assertRaisesRegex(ProtocolError, "密钥对"):
+            c.call(16, blob(path) + word(1))
+        original.replace(public)
         data = c.call(16, blob(path) + word(1))
         c.assert_word(1)
         self.assertEqual(c.gc(3, [path]), [path])
@@ -433,6 +480,10 @@ class DaemonTests(DaemonBase):
             self.assertFalse(list(self.store.glob("tmp-*")))
 
         reject(data.replace(b"signed", b"broken", 1), "signed hash")
+        corrupted = bytearray(data)
+        offset = data.index(b"#", data.index(b"(sig-val", len(prefix))) + 1
+        corrupted[offset] = ord("0") if data[offset] != ord("0") else ord("1")
+        reject(bytes(corrupted), "invalid signature")
         reject(prefix + blob(b"(signature)"), "corrupt signature")
         reject(prefix + word(16_777_217), "too long")
         acl = config / "acl"
@@ -575,6 +626,8 @@ class DaemonTests(DaemonBase):
         c = self.client()
         held, mapped, first, second, dead = [
             c.add(name, b"contents") for name in ("held", "mapped", "first", "second?=value", "dead")]
+        dependency = c.add("dependency", b"dependency")
+        distant = c.add("distant", b"distant", [dependency])
         folder = c.upload("work", b"".join(map(blob, ["nix-archive-1", "(", "type", "directory", ")"])))
         bash = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
         self.assertEqual(c.gc(0), [])
@@ -595,13 +648,14 @@ with open(sys.argv[2], "rb") as source:
         raise RuntimeError("无法创建测试文件映射")
 print("ready", flush=True)
 sys.stdin.readline()
-""", held, mapped])
-            self.assertEqual(set(c.gc(0)), {held, mapped, first, second, folder, bash})
+""", held, mapped], env={**os.environb, b"GC_LONG": b"\xff" + b"x" * 65534 + os.fsencode(distant)})
+            live = {held, mapped, first, second, folder, bash, distant, dependency}
+            self.assertEqual(set(c.gc(0)), live)
             with self.assertRaisesRegex(ProtocolError, "still alive"):
                 c.gc(3, [held])
             self.assertEqual(c.gc(2), [dead])
         self.assertEqual(c.gc(0), [])
-        self.assertEqual(set(c.gc(2)), {held, mapped, first, second, folder, bash})
+        self.assertEqual(set(c.gc(2)), live)
 
     def test_temporary_roots(self):
         self.start()
@@ -916,8 +970,18 @@ echo '# decline'
             path = store_path(self.store, "source", digest(archive), method)
             meta = "/" + Path(path).name[:32] + ".narinfo"
             resources[meta] = (f"StorePath: {path}\nNarHash: sha256:{digest(archive)}\n"
-                               f"NarSize: {len(archive)}\nReferences: \nURL: {method}\nCompression: {method}\n"
-                               f"FileSize: {len(data)}\nFileHash: sha256:{digest(data)}\n").encode()
+                               f"NarSize: {len(archive)}\nReferences: \nURL: {method}\nCompression: {method}\n").encode()
+            for issue, damaged in (("truncated", data[:-1]), ("trailing", data + b"x")):
+                with self.subTest(compression=method, issue=issue):
+                    resources["/" + method] = damaged
+                    with self.assertRaises(ProtocolError):
+                        c.call(10, blob(path))
+                    c.call(1, blob(path))
+                    c.assert_word(0)
+                    self.assertFalse(Path(path).exists())
+                    self.assertFalse(Path(path + ".lock").exists())
+                    self.assertFalse(list(self.store.glob("tmp-*")))
+            resources[meta] += f"FileSize: {len(data)}\nFileHash: sha256:{digest(data)}\n".encode()
             resources["/" + method] = data
             with self.subTest(compression=method):
                 c.call(10, blob(path))
@@ -927,6 +991,68 @@ echo '# decline'
                 c.call(16, blob(path) + word(0))
                 c.assert_word(1)
                 self.assertFalse(list(self.store.glob("tmp-*")))
+
+    def test_substitute_miss_cache(self):
+        resources = {}
+        base = self.http(resources)
+        self.forbid_guix()
+        self.env.pop("GUIX_ALLOW_UNAUTHENTICATED_SUBSTITUTES", None)
+        self.start("--substitute-urls=" + base, substitutes=True)
+        c = self.client()
+        requests = []
+
+        def missing(handler):
+            requests.append(handler.path)
+            handler.send_response(status)
+            handler.send_header("Cache-Control", control)
+            handler.send_header("Age", str(age))
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        for i, (status, control, age, cached) in enumerate((
+                (404, "public, max-age=60", 10, True),
+                (410, 'extension="a, no-cache", MAX-AGE="60"', 10, True),
+                (410, "max-age=60", 60, False),
+                (404, "no-store", 0, False),
+                (410, "max-age=60, private", 0, False),
+                (404, "max-age=-1", 0, False),
+                (404, "max-age = 0", 0, False),
+                (404, "public, x-max-age=600, max-age=0", 0, False),
+                (410, "max-age=60, max-age=0", 0, False),
+                (503, "max-age=60", 0, False))):
+            with self.subTest(status=status, control=control, age=age):
+                path = store_path(self.store, "source", digest(b"absent"), f"absent-{i}")
+                info = "/" + Path(path).name[:32] + ".narinfo"
+                resources[info] = missing
+                for _ in range(2):
+                    c.call(3, blob(path))
+                    c.assert_word(0)
+                self.assertEqual(requests.count(info), 1 if cached else 2)
+                if cached:
+                    entry, = (self.top / "cache").rglob(digest((base + info).encode()))
+                    expired = time.time() - 55
+                    os.utime(entry, (expired, expired))
+                    c.call(3, blob(path))
+                    c.assert_word(0)
+                    self.assertEqual(requests.count(info), 2)
+
+    def test_batch_substitute_query(self):
+        directory = self.top / "cache-server"
+        directory.mkdir()
+        self.forbid_guix()
+        self.env["GUIX_ALLOW_UNAUTHENTICATED_SUBSTITUTES"] = "yes"
+        self.start("--substitute-urls=" + directory.as_uri(), substitutes=True)
+        c = self.client()
+        archive = nar(b"batch")
+        paths = [store_path(self.store, "source", digest(archive), f"batch-{i}") for i in range(513)]
+        available = paths[::2]
+        for path in available:
+            (directory / (Path(path).name[:32] + ".narinfo")).write_text(
+                f"StorePath: {path}\nNarSize: {len(archive)}\nNarHash: sha256:{digest(archive)}\n"
+                "References: \nURL: item.nar\nCompression: none\n")
+        for batch in (paths + paths[:3], paths[::-1]):
+            c.call(32, strings(batch))
+            self.assertEqual(c.items(), sorted(available))
 
     def test_local_substitute(self):
         directory = self.top / "cache-server"

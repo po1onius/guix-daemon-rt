@@ -270,22 +270,56 @@ static int outcome(CURLcode code, long status)
     }
 }
 
+static uint32_t cache_control(const char *p, uint32_t ttl)
+{
+    while (*p && ttl) {
+        p += strspn(p, ", \t");
+        size_t n = strcspn(p, "=, \t");
+        if ((n == 8 && (!strncasecmp(p, "no-cache", n) || !strncasecmp(p, "no-store", n))) ||
+            (n == 7 && !strncasecmp(p, "private", n)))
+            return 0;
+        bool limit = n == 7 && !strncasecmp(p, "max-age", n);
+        p += n;
+        p += strspn(p, " \t");
+        if (*p == '=') {
+            p++;
+            p += strspn(p, " \t");
+            bool quoted = *p == '"';
+            if (quoted)
+                p++;
+            if (limit) {
+                if (*p < '0' || *p > '9')
+                    return 0;
+                char *end;
+                unsigned long max = strtoul(p, &end, 10);
+                if (max < ttl)
+                    ttl = max;
+                p = end;
+            } else if (quoted) {
+                while (*p && *p != '"') {
+                    if (*p == '\\' && p[1])
+                        p++;
+                    p++;
+                }
+            } else
+                p += strcspn(p, ", \t");
+            if (quoted && *p++ != '"')
+                return 0;
+            p += strspn(p, " \t");
+        } else if (limit)
+            return 0;
+        if (*p && *p != ',')
+            return 0;
+    }
+    return ttl;
+}
+
 static uint32_t freshness(CURL *easy, long code)
 {
     uint32_t ttl = code == 200 ? 36 * 3600 : 120;
     struct curl_header *header;
-    for (size_t i = 0; curl_easy_header(easy, "Cache-Control", i, CURLH_HEADER, -1, &header) == CURLHE_OK; i++) {
-        const char *directives = header->value;
-        if (strcasestr(directives, "no-cache") || strcasestr(directives, "no-store") ||
-            strcasestr(directives, "private"))
-            return 0;
-        const char *age = strcasestr(directives, "max-age=");
-        if (age) {
-            unsigned long max = strtoul(age + 8, NULL, 10);
-            if (max < ttl)
-                ttl = max;
-        }
-    }
+    for (size_t i = 0; ttl && curl_easy_header(easy, "Cache-Control", i, CURLH_HEADER, -1, &header) == CURLHE_OK; i++)
+        ttl = cache_control(header->value, ttl);
     if (curl_easy_header(easy, "Age", 0, CURLH_HEADER, -1, &header) == CURLHE_OK) {
         unsigned long age = strtoul(header->value, NULL, 10);
         ttl = age >= ttl ? 0 : ttl - age;
