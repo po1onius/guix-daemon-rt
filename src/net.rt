@@ -141,6 +141,9 @@ pub fn serve(mut settings: Settings) -> Fallible<()> {
     env::set_current_dir("/")?;
     checked(ffi::guix_children(true), "设置子进程回收方式")?;
     if settings.discover { crate::process::discover(&settings)?; }
+    if settings.allow_substitutes && settings.allow_unsigned {
+        diagnostic!("警告：已通过环境变量禁用替代源签名验证，仅限隔离测试环境");
+    }
     if ffi::getuid() == 0 && settings.group.is_empty() {
         diagnostic!("guix-daemon: 正以 root 运行，建议使用 --build-users-group 指定独立构建用户");
     }

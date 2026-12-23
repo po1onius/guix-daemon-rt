@@ -199,11 +199,9 @@ impl Goal {
             }
             if self.drv.fixed().is_none() { return Err("download must have a fixed-output hash".into()); }
             let out = layout.outputs.first().ok_or("missing output")?;
-            let mut env = process::environment();
-            env.insert("NIX_STORE".to_string(), settings.store.clone());
-            env.insert("_NIX_OPTIONS".to_string(), settings.pack()?);
-            let argv = ["guix".to_string(), "perform-download".to_string(), self.file.clone(), out.actual.clone()];
-            return process::exec(&settings.guix, &argv, &env);
+            process::prepare()?;
+            crate::download::run(&self.drv, &out.actual, settings)?;
+            ffi::_exit(0);
         }
         if !self.drv.builder.starts_with('/') { return Err("builder must be an absolute path".into()); }
         let canonical = fs::canonicalize(&self.drv.builder)?;

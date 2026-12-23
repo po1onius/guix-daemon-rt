@@ -45,6 +45,12 @@ unsafe extern "C" {
     pub safe fn guix_md_write(id: u32, data: &[u8]);
     #[never_panics]
     pub safe fn guix_md_read(id: u32, bytes: &mut [u8]) -> i32;
+    #[never_panics]
+    pub safe fn guix_initial_acl(public: &[u8], bytes: &mut [u8]) -> i32;
+    #[never_panics]
+    pub safe fn guix_sign(fd: i32, public: &[u8], digest: &[u8], bytes: &mut [u8]) -> i32;
+    #[never_panics]
+    pub safe fn guix_verify(acl: &[u8], signature: &[u8], digest: &[u8]) -> i32;
 }
 
 unsafe extern "C" {
@@ -110,6 +116,40 @@ unsafe extern "C" {
     #[unconfined]
     #[never_panics]
     pub safe fn _exit(status: i32) -> !;
+}
+
+unsafe extern "C" {
+    #[unconfined]
+    #[never_panics]
+    pub safe fn guix_builtin_prepare(store: &[u8]) -> i32;
+    #[unconfined]
+    #[never_panics]
+    pub safe fn guix_download_url(url: &[u8], output: &[u8], trace: bool) -> i32;
+    #[unconfined]
+    #[never_panics]
+    pub safe fn guix_git_download(url: &[u8], revision: &[u8], output: &[u8], recursive: bool) -> i32;
+    #[unconfined]
+    #[never_panics]
+    pub safe fn guix_mirrors(script: &[u8], fields: &[u8], source: &[u8], compiled: &[u8]) -> i32;
+}
+
+unsafe extern "C" {
+    #[never_panics]
+    pub safe fn guix_http_start(url: &[u8], stage: &[u8], limit: u64, local: bool) -> i32;
+    #[never_panics]
+    pub safe fn guix_http_close(id: u32);
+    #[never_panics]
+    pub safe fn guix_http_poll(client: i32) -> i32;
+    #[never_panics]
+    pub safe fn guix_http_status(id: u32, received: &mut u64, status: &mut i32, ttl: &mut u32) -> i32;
+    #[never_panics]
+    pub safe fn guix_http_read(id: u32, data: &mut [u8]) -> i32;
+    #[never_panics]
+    pub safe fn guix_decode_open(compression: &[u8]) -> i32;
+    #[never_panics]
+    pub safe fn guix_decode(input: &[u8], output: &mut [u8], used: &mut usize) -> i32;
+    #[never_panics]
+    pub safe fn guix_decode_close();
 }
 
 unsafe extern "C" {

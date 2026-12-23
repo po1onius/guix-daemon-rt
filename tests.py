@@ -2,7 +2,9 @@ import bz2
 import contextlib
 import gzip
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import lzma
 import os
 from pathlib import Path
 import shutil
@@ -12,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -206,6 +209,52 @@ class DaemonBase(unittest.TestCase):
         self.addCleanup(client.close)
         return client
 
+    def declined_offload(self, client, bash):
+        client.options(substitutes=False, offload=True)
+        builder = client.upload("bash", nar(Path(bash).read_bytes(), True))
+        drv, _ = self.recipe(client, builder, "offload-probe", "exit 1")
+        with self.assertRaisesRegex(ProtocolError, "no build machines available"):
+            client.call(9, strings([drv]) + word(0))
+
+    def forbid_guix(self):
+        command = self.top / "unexpected-guix"
+        report = self.top / "unexpected-commands"
+        command.write_text(f"""#!{shutil.which("bash")}
+echo "$1" >> "{report}"
+exit 90
+""")
+        command.chmod(0o700)
+        self.env["GUIX"] = str(command)
+        self.addCleanup(lambda: self.assertFalse(report.exists(), report.read_text() if report.exists() else ""))
+
+    def http(self, resources):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                resource = resources.get(self.path)
+                if resource is None:
+                    self.send_error(404)
+                elif callable(resource):
+                    resource(self)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(resource)))
+                    self.end_headers()
+                    self.wfile.write(resource)
+
+        for key in list(self.env):
+            if key.lower().endswith("_proxy"):
+                self.env.pop(key)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
     def recipe(self, c, builder, name, script, sources=(), dependencies=()):
         def encode(path, mask):
             output = json.dumps(path)
@@ -224,8 +273,97 @@ class DaemonBase(unittest.TestCase):
         self.assertEqual(c.items(), ["out"])
         return drv, output
 
+    def builtin(self, c, name, url, data, *, commit=None, recursive=False, executable=False,
+                methods="(upstream)", **mirrors):
+        if commit is not None or executable:
+            sha = digest(data if commit is not None else nar(data, True))
+            algorithm = "r:sha256"
+            out = store_path(self.store, "source", sha, name)
+        else:
+            sha = digest(data)
+            algorithm = "sha256"
+            key = digest(f"fixed:out:sha256:{sha}:".encode())
+            out = store_path(self.store, "output:out", key, name)
+        encoded = "(" + " ".join(map(json.dumps, url)) + ")" if isinstance(url, list) else json.dumps(url)
+        env = {"out": out, "url": encoded, **mirrors}
+        if methods is not None:
+            env["download-methods"] = methods
+        if executable:
+            env["executable"] = "1"
+        if commit is not None:
+            env.update({"commit": commit, "recursive?": "#t" if recursive else "#f"})
+        args = ",".join(f"({json.dumps(k)},{json.dumps(v)})" for k, v in sorted(env.items()))
+        source = sorted(set(mirrors.values()))
+        inputs = json.dumps(source, separators=(",", ":"))
+        builder = "builtin:git-download" if commit is not None else "builtin:download"
+        body = (f'Derive([("out","{out}","{algorithm}","{sha}")],[],{inputs},'
+                f'"x86_64-linux","{builder}",[],[{args}])')
+        drv = c.add(name + ".drv", body, source)
+        return drv, Path(out)
+
 
 class DaemonTests(DaemonBase):
+    def test_builtin_download(self):
+        data = b"hello\n" * 16385
+        resources = {"/plain": data, "/upstream/source": data, "/by-hash/" + digest(data): data}
+        base = self.http(resources)
+        self.forbid_guix()
+        self.start()
+        c = self.client()
+        c.options(substitutes=False)
+        mirrors = c.add("mirrors", f'((example "{base}/upstream/"))')
+        content = c.add("content-addressed-mirrors", f"""
+(begin
+ (use-modules (guix base16) (guix base32))
+ (list (lambda (file algo hash)
+         (string-append "{base}/by-hash/" (bytevector->base16-string hash)))))
+""")
+        for name, url, options in (
+                ("direct", base + "/plain", {"methods": None}),
+                ("executable", base + "/plain", {"executable": True}),
+                ("multiple", [base + "/missing", base + "/plain"], {}),
+                ("mirror", "mirror://example/source", {"mirrors": mirrors}),
+                ("content", base + "/missing", {"content-addressed-mirrors": content,
+                                                "methods": "(upstream content-addressed-mirrors)"})):
+            with self.subTest(name=name):
+                drv, out = self.builtin(c, name, url, data, **options)
+                for mode in (0, 2):
+                    c.call(9, strings([drv]) + word(mode))
+                    c.assert_word(1)
+                    self.assertEqual(out.read_bytes(), data)
+                self.assertEqual(out.stat().st_mode & 0o777, 0o555 if name == "executable" else 0o444)
+        self.assertIn(b"@ download-started", c.logs)
+        self.assertIn(b"@ download-succeeded", c.logs)
+
+    def test_builtin_download_rejection(self):
+        value = b"private"
+        source = self.top / "test-source"
+        source.write_bytes(value)
+
+        def redirect(handler):
+            handler.send_response(302)
+            handler.send_header("Location", source.as_uri())
+            handler.end_headers()
+
+        base = self.http({"/redirect": redirect, "/wrong": b"other"})
+        self.forbid_guix()
+        self.start()
+        c = self.client()
+        for name, url, options in (
+                ("local", source.as_uri(), {}),
+                ("redirect", base + "/redirect", {}),
+                ("list", [source.as_uri(), base + "/wrong"], {}),
+                ("wrong", base + "/wrong", {}),
+                ("git", source.as_uri(), {"commit": "main"}),
+                ("disabled", base + "/wrong", {"methods": "()"})):
+            with self.subTest(name=name):
+                drv, out = self.builtin(c, name, url, value, **options)
+                with self.assertRaises(ProtocolError):
+                    c.call(9, strings([drv]) + word(0))
+                self.assertFalse(out.exists())
+                c.call(1, blob(str(out)))
+                c.assert_word(0)
+
     def test_command_line(self):
         for arguments, prefix in ((["--help"], b"Usage: guix-daemon"),
                                   (["-M2", "-c", "1", "--version"], b"guix-daemon (GNU Guix)")):
@@ -258,34 +396,55 @@ class DaemonTests(DaemonBase):
         other = self.client()
         self.assertEqual(Path(other.add("healthy", b"data")).read_bytes(), b"data")
 
-    def test_authentication_reply_limits(self):
+    def test_archive_authentication(self):
+        from test_support import setup_signing
         config = Path(self.env["GUIX_CONFIGURATION_DIRECTORY"])
         config.mkdir()
-        (config / "signing-key.sec").touch(mode=0o600)
-        reply = self.top / "reply"
-        helper = self.top / "guix"
-        helper.write_text(f"""#!{sys.executable}
-from pathlib import Path
-import sys
-assert sys.argv[1:] == ["authenticate"]
-assert sys.stdin.buffer.readline().startswith(b"sign ")
-sys.stdout.buffer.write(Path({str(reply)!r}).read_bytes())
-""")
-        helper.chmod(0o700)
-        self.env["GUIX"] = str(helper)
-        self.start()
+        setup_signing(shutil.which("guix"), config)
+        self.forbid_guix()
+        self.start("--disable-chroot")
         c = self.client()
-        path = c.add("fixture", b"data")
-        request = blob(path) + word(1)
-        for response, error in ((b"0" * 24 + b" 2:ok", "invalid reply"),
-                                (b"0 " + b"0" * 24 + b":", "invalid reply"),
-                                (b"0 16777217:", "reply too long")):
-            reply.write_bytes(response)
-            with self.subTest(response=response), self.assertRaisesRegex(ProtocolError, error):
-                c.call(16, request)
-        reply.write_bytes(b"0" * 23 + b" " + b"0" * 22 + b"2:ok")
-        self.assertTrue(c.call(16, request).endswith(word(1) + blob(b"ok")))
+        shell = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
+        drv, path = self.recipe(c, shell, "sign", 'printf signed > "$out"')
+        c.call(9, strings([drv]) + word(0))
         c.assert_word(1)
+        key = config / "signing-key.sec"
+        key.chmod(0o644)
+        with self.assertRaisesRegex(ProtocolError, "should be secret"):
+            c.call(16, blob(path) + word(1))
+        key.chmod(0o400)
+        real = key.rename(config / "secret")
+        key.symlink_to(real)
+        with self.assertRaises(ProtocolError):
+            c.call(16, blob(path) + word(1))
+        key.unlink()
+        real.rename(key)
+        data = c.call(16, blob(path) + word(1))
+        c.assert_word(1)
+        self.assertEqual(c.gc(3, [path]), [path])
+        prefix = nar(b"signed") + word(0x4558494E) + blob(path) + strings([]) + blob(drv) + word(1)
+        self.assertTrue(data.startswith(prefix))
+        self.assertIn(b"(signature", data[len(prefix):])
+
+        def reject(stream, reason):
+            with self.assertRaisesRegex(ProtocolError, reason):
+                c.call(27, source=word(1) + stream + word(0))
+            self.assertFalse(Path(path).exists())
+            self.assertFalse(list(self.store.glob("tmp-*")))
+
+        reject(data.replace(b"signed", b"broken", 1), "signed hash")
+        reject(prefix + blob(b"(signature)"), "corrupt signature")
+        reject(prefix + word(16_777_217), "too long")
+        acl = config / "acl"
+        authorized = acl.read_bytes()
+        acl.write_bytes(b"(acl)")
+        reject(data, "unauthorized")
+        acl.write_bytes(authorized.replace(b"import", b"other"))
+        reject(data, "授权列表")
+        acl.write_bytes(authorized)
+        c.call(27, source=word(1) + data + word(0))
+        self.assertEqual(c.items(), [path])
+        self.assertEqual(Path(path).read_bytes(), b"signed")
 
     def test_versions_and_recovery(self):
         self.start()
@@ -408,6 +567,41 @@ sys.stdout.buffer.write(Path({str(reply)!r}).read_bytes())
             c.upload("unknown", nar(b"data"), algorithm="missing")
         self.assertTrue(Path(c.upload("directory", directory)).is_dir())
         self.assertFalse(list(self.store.glob("tmp-*")))
+
+    def test_busy_store_items(self):
+        self.env["NIX_STORE"] = self.env.pop("NIX_STORE_DIR")
+        self.forbid_guix()
+        self.start()
+        c = self.client()
+        held, mapped, first, second, dead = [
+            c.add(name, b"contents") for name in ("held", "mapped", "first", "second?=value", "dead")]
+        folder = c.upload("work", b"".join(map(blob, ["nix-archive-1", "(", "type", "directory", ")"])))
+        bash = c.upload("bash", nar(Path(shutil.which("bash")).read_bytes(), True))
+        self.assertEqual(c.gc(0), [])
+        with contextlib.ExitStack() as stack:
+            def start(command, **kwargs):
+                process = stack.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kwargs))
+                stack.callback(self.stop, process)
+                self.assertEqual(process.stdout.readline(), b"ready\n")
+            start([bash, "-c", "echo ready; read -r line"], cwd=folder,
+                  env=dict(os.environ, GC_PATH=f"{first}/bin:{second}/lib", GC_OTHER=dead + "suffix"))
+            start([sys.executable, "-B", "-c", """
+import ctypes, mmap, sys
+held = open(sys.argv[1], "rb")
+with open(sys.argv[2], "rb") as source:
+    mapping = ctypes.CDLL(None).mmap
+    mapping.restype = ctypes.c_void_p
+    if mapping(None, 8, mmap.PROT_READ, mmap.MAP_PRIVATE, source.fileno(), 0) == ctypes.c_void_p(-1).value:
+        raise RuntimeError("无法创建测试文件映射")
+print("ready", flush=True)
+sys.stdin.readline()
+""", held, mapped])
+            self.assertEqual(set(c.gc(0)), {held, mapped, first, second, folder, bash})
+            with self.assertRaisesRegex(ProtocolError, "still alive"):
+                c.gc(3, [held])
+            self.assertEqual(c.gc(2), [dead])
+        self.assertEqual(c.gc(0), [])
+        self.assertEqual(set(c.gc(2)), {held, mapped, first, second, folder, bash})
 
     def test_temporary_roots(self):
         self.start()
@@ -577,9 +771,11 @@ sys.stdout.buffer.write(Path({str(reply)!r}).read_bytes())
         helper = self.top / "guix"
         helper.write_text(f"""#!{shutil.which("bash")}
 set -eu
-test "$1 $2" = "gc --list-busy"
+test "$1" = offload
+read -r request
 test -z "${{LISTEN_PID-}}${{LISTEN_FDS-}}${{LISTEN_FDNAMES-}}"
 printf '%s' "$GUIX_DAEMON_SOCKET" > "{report}"
+echo '# decline'
 """)
         helper.chmod(0o700)
         self.env.update(GUIX=str(helper), GUIX_DAEMON_SOCKET=self.socket + "-inherited", LISTEN_FDNAMES="guix")
@@ -594,52 +790,51 @@ printf '%s' "$GUIX_DAEMON_SOCKET" > "{report}"
                  "os.set_inheritable(3, True)\n"
                  "os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS='1')\n"
                  "os.execv(sys.argv[2], sys.argv[2:])",
-                 str(fd), DAEMON, "--listen", self.socket + "-unused", "--no-substitutes", "--no-offload"],
+                 str(fd), DAEMON, "--listen", self.socket + "-unused", "--no-substitutes", "--max-jobs=0"],
                 pass_fds=(fd,), env=self.env)
             self.addCleanup(self.stop, child)
             c = self.client()
             path = c.add("activated", b"hello")
             self.assertEqual(Path(path).read_bytes(), b"hello")
             self.assertFalse(Path(self.socket + "-unused").exists())
-            c.gc(0)
+            self.declined_offload(c, shutil.which("bash"))
             self.assertEqual(report.read_text(), self.socket)
 
     def test_substitute_recovery(self):
-        helper = self.top / "substitute"
         archive = nar(b"contents")
-        helper.write_text(f"""#!{sys.executable}
-import os
-from pathlib import Path
-import sys
-import time
-
-for request in sys.stdin:
-    op, path, *args = request.split()
-    if op == "info":
-        os.write(4, (path + "\\n\\n0\\n{len(archive)}\\n{len(archive)}\\n\\n").encode())
-    elif op == "substitute":
-        target = Path(args[0])
-        target.write_bytes(b"contents")
-        target.chmod(0o444)
-        os.utime(target, (1, 1))
-        os.write(4, b"succ")
-        if path.endswith("-truncated"):
-            sys.exit(17)
-        if path.endswith("-silent"):
-            time.sleep(20)
-        os.write(2, b"partial reply\\n")
-        time.sleep(0.05)
-        os.write(4, b"ess sha256:{digest(archive)} {len(archive)}\\n")
-    else:
-        sys.exit(18)
-""")
-        helper.chmod(0o700)
-        self.env.update(GUIX=str(helper))
-        self.start("--max-silent-time=1", "--max-jobs=0", substitutes=True)
+        resources = {}
+        base = self.http(resources)
+        self.forbid_guix()
+        self.env["GUIX_ALLOW_UNAUTHENTICATED_SUBSTITUTES"] = "yes"
+        self.start("--max-silent-time=1", "--max-jobs=0", "--substitute-urls=" + base, substitutes=True)
         c = self.client()
         c.options()
-        for name, error, status in (("truncated", "end-of-file", 1), ("silent", "inactivity", 101)):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def partial(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(archive)))
+            handler.end_headers()
+            handler.wfile.write(archive[:64])
+            if handler.path == "/silent":
+                release.wait(5)
+
+        def publish(name, data, locations=None, size=len(archive)):
             path = store_path(self.store, "text", digest(b"contents"), name)
+            body = (f"StorePath: {path}\nNarHash: sha256:{digest(archive)}\n"
+                    f"NarSize: {size}\nReferences: \n")
+            for url in locations or [name]:
+                body += f"URL: {url}\nCompression: none\n"
+            resources["/" + Path(path).name[:32] + ".narinfo"] = body.encode()
+            resources["/" + name] = data
+            return path
+
+        for name, data, error, status in (("truncated", partial, "end-of-file", 1),
+                                          ("silent", partial, "inactivity", 101),
+                                          ("trailing", archive + b"x", "declared size|trailing", 1),
+                                          ("corrupt", nar(b"CONTENTS"), "hash mismatch", 1)):
+            path = publish(name, data)
             with self.assertRaisesRegex(ProtocolError, error) as failure:
                 c.call(10, blob(path))
             self.assertEqual(failure.exception.status, status)
@@ -650,11 +845,140 @@ for request in sys.stdin:
             self.assertFalse(Path(path).exists())
             self.assertFalse(Path(path + ".lock").exists())
             self.assertFalse(list(self.store.glob("tmp-*")))
-        path = store_path(self.store, "text", digest(b"contents"), "healthy")
+        release.set()
+        path = publish("healthy", archive, ["absent", "healthy"])
         c.call(10, blob(path))
         c.assert_word(1)
         self.assertEqual(Path(path).read_bytes(), b"contents")
-        self.assertIn(b"partial reply", c.logs)
+        self.assertIn(f"@ substituter-succeeded {path}\n".encode(), c.logs)
+
+    def test_compressed_substitutes(self):
+        resources = {}
+        base = self.http(resources)
+        self.forbid_guix()
+        self.env["GUIX_ALLOW_UNAUTHENTICATED_SUBSTITUTES"] = "yes"
+        self.start("--substitute-urls=" + base, substitutes=True)
+        c = self.client()
+        raw = os.urandom(512 * 1024 + 17) + b"A" * 131072
+        archive = nar(raw, True)
+        for method, data in (
+                ("none", archive), ("gzip", gzip.compress(archive)), ("xz", lzma.compress(archive)),
+                ("bzip2", bz2.compress(archive)),
+                ("lzip", subprocess.check_output(["lzip", "-c"], input=archive)),
+                ("zstd", subprocess.check_output(["zstd", "-q", "-c"], input=archive))):
+            path = store_path(self.store, "source", digest(archive), method)
+            meta = "/" + Path(path).name[:32] + ".narinfo"
+            resources[meta] = (f"StorePath: {path}\nNarHash: sha256:{digest(archive)}\n"
+                               f"NarSize: {len(archive)}\nReferences: \nURL: {method}\nCompression: {method}\n"
+                               f"FileSize: {len(data)}\nFileHash: sha256:{digest(data)}\n").encode()
+            resources["/" + method] = data
+            with self.subTest(compression=method):
+                c.call(10, blob(path))
+                c.assert_word(1)
+                self.assertEqual(Path(path).read_bytes(), raw)
+                self.assertEqual(Path(path).stat().st_mode & 0o777, 0o555)
+                c.call(16, blob(path) + word(0))
+                c.assert_word(1)
+                self.assertFalse(list(self.store.glob("tmp-*")))
+
+    def test_local_substitute(self):
+        directory = self.top / "cache-server"
+        directory.mkdir()
+        self.forbid_guix()
+        self.env["GUIX_ALLOW_UNAUTHENTICATED_SUBSTITUTES"] = "yes"
+        self.start("--substitute-urls=" + directory.as_uri(), substitutes=True)
+        c = self.client()
+        data = os.urandom(512 * 1024 + 5)
+        archive = nar(data)
+        path = store_path(self.store, "source", digest(archive), "from-file")
+        name = Path(path).name[:32] + ".narinfo"
+        description = (f"StorePath: {path}\nNarSize: {len(archive)}\nNarHash: sha256:{digest(archive)}\n"
+                       "References: \nURL: missing\nCompression: zstd\nURL: item.nar\nCompression: none\n"
+                       f"FileSize: {len(archive)}\nFileHash: sha256:")
+        (directory / "item.nar").write_bytes(archive)
+        (directory / name).write_text(description + "0" * 64 + "\n")
+        with self.assertRaisesRegex(ProtocolError, "compressed file hash mismatch"):
+            c.call(10, blob(path))
+        self.assertFalse(Path(path).exists())
+        (directory / name).write_text(description + digest(archive) + "\n")
+        c.call(10, blob(path))
+        c.assert_word(1)
+        self.assertEqual(Path(path).read_bytes(), data)
+
+    def test_parallel_substitute_streams(self):
+        resources = {}
+        base = self.http(resources)
+        self.forbid_guix()
+        self.env["GUIX_ALLOW_UNAUTHENTICATED_SUBSTITUTES"] = "yes"
+        self.start("--max-jobs=2", "--substitute-urls=" + base, substitutes=True)
+        c = self.client()
+        payload = os.urandom(2 * 1024 * 1024 + 13)
+        large = gzip.compress(nar(payload))
+        started, drained, release = (threading.Event() for _ in range(3))
+        self.addCleanup(release.set)
+
+        def publish(name, raw, refs=()):
+            path = store_path(self.store, "text" + "".join(":" + ref for ref in refs), digest(raw), name)
+            refs = " ".join(Path(ref).name for ref in refs)
+            resources["/" + Path(path).name[:32] + ".narinfo"] = (
+                f"StorePath: {path}\nNarHash: sha256:{digest(nar(raw))}\nNarSize: {len(nar(raw))}\n"
+                f"References: {refs}\nURL: {name}\nCompression: gzip\n").encode()
+            return path
+
+        def slow(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(large)))
+            handler.end_headers()
+            handler.wfile.write(large[:4096])
+            started.set()
+            if drained.wait(5):
+                handler.wfile.write(large[4096:])
+
+        def fast(handler):
+            started.wait(5)
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(large)))
+            handler.end_headers()
+            handler.wfile.write(large)
+            drained.set()
+
+        def blocked(handler):
+            started.set()
+            release.wait(5)
+
+        first = publish("first", payload)
+        second = publish("second", payload)
+        a, b = sorted([first, second])
+        resources["/" + Path(a).name[33:]] = slow
+        resources["/" + Path(b).name[33:]] = fast
+        goal = publish("goal", b"done", [a, b])
+        resources["/goal"] = gzip.compress(nar(b"done"))
+        c.call(10, blob(goal))
+        c.assert_word(1)
+        self.assertTrue(drained.is_set())
+        self.assertEqual(Path(a).read_bytes(), payload)
+        self.assertEqual(Path(b).read_bytes(), payload)
+        self.assertTrue(Path(a).samefile(b))
+        self.assertEqual(Path(goal).read_bytes(), b"done")
+        started.clear()
+        cancelled = publish("cancelled", b"data")
+        resources["/cancelled"] = blocked
+        other = self.client()
+        other.sock.sendall(word(10) + blob(cancelled))
+        self.assertTrue(started.wait(5))
+        other.close()
+        for _ in range(200):
+            if not Path(cancelled + ".lock").exists() and not list(self.store.glob("tmp-*")):
+                break
+            time.sleep(0.01)
+        self.assertFalse(Path(cancelled + ".lock").exists())
+        self.assertFalse(list(self.store.glob("tmp-*")))
+        self.assertFalse(Path(cancelled).exists())
+        release.set()
+        resources["/cancelled"] = gzip.compress(nar(b"data"))
+        c.call(10, blob(cancelled))
+        c.assert_word(1)
+        self.assertEqual(Path(cancelled).read_bytes(), b"data")
 
     def test_malformed(self):
         self.start()

@@ -1,83 +1,15 @@
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::os::unix::fs::MetadataExt;
 use crate::db::Info;
 use crate::nar::{Input, Output, Source};
-use crate::process::Agent;
+use crate::pki;
 use crate::store::Store;
 use crate::{files, paths, wire::Wire, Fallible};
 
 const MAGIC: u64 = 0x4558494e;
 
-impl Agent {
-    #[partial]
-    #[unconfined]
-    fn auth_field(&mut self, separator: u8) -> Fallible<usize> {
-        let mut field = [0u8; 24];
-        for i in 0..field.len() {
-            self.receive.read_exact(std::slice::from_mut(&mut field[i]))?;
-            if field[i] == separator {
-                return std::str::from_utf8(&field[..i]).map_err(|_| "invalid authentication response")?.parse()
-                    .map_err(|_| "invalid number from guix authenticate".into());
-            }
-        }
-        Err("invalid reply from guix authenticate".into())
-    }
-
-    #[partial]
-    #[unconfined]
-    fn auth_reply(&mut self, command: &[u8]) -> Fallible<Vec<u8>> {
-        self.write(command)?;
-        let code = self.auth_field(b' ')?;
-        let len = self.auth_field(b':')?;
-        if len > 16_777_216 { return Err("authentication reply too long".into()); }
-        let mut reply = vec![0u8; len];
-        self.receive.read_exact(&mut reply)?;
-        if code != 0 {
-            let message: String = reply.into_iter().map(|b| b as char).collect();
-            return Err(message.into());
-        }
-        Ok(reply)
-    }
-}
-
 impl Store {
-    #[partial]
-    #[unconfined]
-    fn authenticate(&mut self, command: &[u8]) -> Fallible<Vec<u8>> {
-        let mut agent = match self.auth.take() {
-            Some(agent) => agent,
-            None => Agent::new(&self.settings, &["authenticate"])?,
-        };
-        let result = agent.auth_reply(command)?;
-        self.auth = Some(agent);
-        Ok(result)
-    }
-
-    #[partial]
-    #[unconfined]
-    fn sign(&mut self, digest: &str) -> Fallible<Vec<u8>> {
-        let dir = std::env::var("GUIX_CONFIGURATION_DIRECTORY").unwrap_or_else(|_| env!("CONFIG").to_string());
-        let key = format!("{dir}/signing-key.sec");
-        let meta = fs::symlink_metadata(&key)?;
-        if !meta.is_file() || meta.mode() & 0o077 != 0 {
-            return Err(format!("file `{key}' should be secret (inaccessible to everybody else)!").into());
-        }
-        self.authenticate(format!("sign {}:{key} {}:{digest}", key.len(), digest.len()).as_bytes())
-    }
-
-    #[partial]
-    #[unconfined]
-    fn verify_signature(&mut self, signature: &[u8], digest: &str) -> Fallible<()> {
-        let mut command = format!("verify {}:", signature.len()).into_bytes();
-        command.extend_from_slice(signature);
-        let verified = self.authenticate(&command)?;
-        if verified.as_slice() != digest.as_bytes() {
-            return Err("signed hash doesn't match actual contents of imported archive; archive could be corrupt".into());
-        }
-        Ok(())
-    }
-
     #[partial]
     #[unconfined]
     pub fn export(&mut self, wire: &mut Wire, path: &str, sign: bool) -> Fallible<()> {
@@ -96,7 +28,8 @@ impl Store {
         for reference in &info.references { out.bytes(reference.as_bytes())?; }
         out.bytes(info.deriver.as_bytes())?;
         if sign {
-            let signature = self.sign(&paths::hex(&out.hashes.archive.finish()?))?;
+            let signature = pki::sign(&out.hashes.archive.finish()?)?;
+            if self.settings.debug { diagnostic!("已签署归档 {path}，签名长度 {} 字节", signature.len()); }
             out.number(1)?;
             out.bytes(&signature)?;
         } else {
@@ -152,14 +85,20 @@ impl Store {
             let deriver = input.text()?;
             if !deriver.is_empty() { self.validate(&deriver)?; }
             let mut info = Info { path, hash, time: 0, size, references, deriver };
-            let signed = paths::hex(&input.hashes.archive.finish()?);
+            let signed = input.hashes.archive.finish()?;
             let verified = match input.number()? {
                 0 => Err(format!("imported archive of `{}' lacks a signature", info.path).into()),
-                1 => self.verify_signature(&input.bytes(16_777_216)?, &signed),
+                1 => {
+                    let signature = input.bytes(16_777_216)?;
+                    pki::acl().and_then(|acl| pki::verify(&acl, &signature, &signed))
+                }
                 _ => return Err("invalid signature marker".into()),
             };
             if let Err(error) = verified {
                 if !self.content_addressed(&info, &stage.item)? { return Err(error); }
+                if self.settings.debug { diagnostic!("依据内容地址导入 {}，{}", info.path, error.message); }
+            } else if self.settings.debug {
+                diagnostic!("导入归档 {} 签名验证通过", info.path);
             }
             if !info.deriver.is_empty() && !self.db.valid(&info.deriver)? { info.deriver.clear(); }
             imported.push(self.install(stage, info, false)?);

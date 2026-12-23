@@ -1,0 +1,176 @@
+use std::os::fd::AsRawFd;
+use crate::{checked, config::Settings, ffi, log::Watch, paths, wire::Wire, Failure, Fallible};
+
+#[partial]
+pub fn poll(wire: &Wire) -> Fallible<()> {
+    checked(ffi::guix_http_poll(wire.input.get_ref().as_raw_fd()), "等待替代源响应")?;
+    Ok(())
+}
+
+pub struct Request {
+    id: u32,
+    watch: Watch,
+    pub received: u64,
+    pub code: i32,
+    pub ttl: u32,
+}
+
+impl Drop for Request {
+    #[partial]
+    fn drop(&mut self) { ffi::guix_http_close(self.id); }
+}
+
+impl Request {
+    #[partial]
+    #[unconfined]
+    pub fn new(url: &str, stage: &str, limit: u64, local: bool) -> Fallible<Request> {
+        let watch = Watch::new()?;
+        let id = checked(ffi::guix_http_start(url.as_bytes(), stage.as_bytes(), limit, local), "启动替代源请求")?;
+        Ok(Request { id: id.cast_unsigned(), watch, received: 0, code: 0, ttl: 0 })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn status(&mut self, settings: &Settings) -> Fallible<bool> {
+        let previous = self.received;
+        let rc = ffi::guix_http_status(self.id, &mut self.received, &mut self.code, &mut self.ttl);
+        if self.received != previous { self.watch.touch()?; }
+        self.watch.check_time(settings)?;
+        match rc {
+            0 => Ok(false),
+            1 => Ok(true),
+            -61 => Err("unexpected end-of-file from substitute server".into()),
+            -110 => Err(Failure { status: 101, message: "substitute download timed out".to_string() }),
+            _ => {
+                let error = std::io::Error::from_raw_os_error(rc.saturating_neg());
+                Err(format!("替代源请求失败，HTTP 状态 {}，{error}", self.code).into())
+            }
+        }
+    }
+
+    #[partial]
+    pub fn body(&self) -> Fallible<Vec<u8>> {
+        if self.received > 4_194_304 { return Err("替代源元数据过长".into()); }
+        let mut bytes = vec![0; self.received as usize];
+        if !bytes.is_empty() {
+            let n = checked(ffi::guix_http_read(self.id, &mut bytes), "读取替代源元数据")?;
+            if n.cast_unsigned() as u64 != self.received { return Err("替代源元数据长度不符".into()); }
+        }
+        Ok(bytes)
+    }
+}
+
+pub struct Reader {
+    request: Request,
+    raw: Vec<u8>,
+    start: usize,
+    end: usize,
+    output: Vec<u8>,
+    pos: usize,
+    len: usize,
+    eof: bool,
+    file_digest: Option<paths::Digest>,
+    decoded: u64,
+    limit: u64,
+    progress: u64,
+    label: String,
+}
+
+impl Drop for Reader {
+    #[partial]
+    fn drop(&mut self) { ffi::guix_decode_close(); }
+}
+
+impl Reader {
+    #[partial]
+    pub fn new(request: Request, compression: &str, label: String, file_digest: Option<paths::Digest>, limit: u64) -> Fallible<Reader> {
+        checked(ffi::guix_decode_open(compression.as_bytes()), "初始化 NAR 解压器")?;
+        Ok(Reader {
+            request, raw: vec![0; 65536], start: 0, end: 0, output: vec![0; 65536], pos: 0, len: 0,
+            eof: false, file_digest, decoded: 0, limit, progress: 0, label,
+        })
+    }
+
+    #[partial]
+    #[unconfined]
+    fn receive(&mut self, wire: &mut Wire, settings: &Settings) -> Fallible<()> {
+        loop {
+            self.request.status(settings)?;
+            let rc = ffi::guix_http_read(self.request.id, &mut self.raw);
+            if rc == -11 {
+                poll(wire)?;
+                continue;
+            }
+            let n = checked(rc, "读取替代项")?.cast_unsigned() as usize;
+            self.start = 0;
+            self.end = n;
+            self.eof = n == 0;
+            if let Some(hash) = &mut self.file_digest {
+                hash.update(self.raw.get(..n).ok_or("替代项数据长度异常")?);
+            }
+            if settings.trace && self.request.received.saturating_sub(self.progress) >= 1_048_576 {
+                self.progress = self.request.received;
+                wire.log(format!("@ download-progress {} {}\n", self.label, self.progress).as_bytes())?;
+            }
+            return Ok(());
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn refill(&mut self, wire: &mut Wire, settings: &Settings) -> Fallible<bool> {
+        loop {
+            if self.start == self.end && !self.eof { self.receive(wire, settings)?; }
+            let input = self.raw.get(self.start..self.end).ok_or("压缩数据范围无效")?;
+            let mut used = 0usize;
+            let n = checked(ffi::guix_decode(input, &mut self.output, &mut used), "替代项解压失败")?.cast_unsigned() as usize;
+            if used > input.len() || n > self.output.len() { return Err("解压器返回的长度无效".into()); }
+            self.start = self.start.saturating_add(used);
+            self.pos = 0;
+            self.len = n;
+            self.decoded = self.decoded.saturating_add(n as u64);
+            if self.limit != 0 && self.decoded > self.limit { return Err("substitute NAR exceeds declared size".into()); }
+            if n != 0 {
+                if self.decoded % 1_048_576 < n as u64 {
+                    wire.wait(&[], 0)?;
+                    self.request.watch.check_time(settings)?;
+                }
+                return Ok(true);
+            }
+            if used == 0 {
+                if !self.eof { return Err("解压器未消耗输入".into()); }
+                return Ok(false);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn read_exact(&mut self, wire: &mut Wire, settings: &Settings, mut data: &mut [u8]) -> Fallible<()> {
+        while !data.is_empty() {
+            if self.pos == self.len && !self.refill(wire, settings)? {
+                return Err("unexpected end-of-file in substitute NAR".into());
+            }
+            let available = self.output.get(self.pos..self.len).ok_or("归档解压范围无效")?;
+            let n = data.len().min(available.len());
+            data[..n].copy_from_slice(&available[..n]);
+            self.pos = self.pos.saturating_add(n);
+            data = data.get_mut(n..).ok_or("归档读取长度无效")?;
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn finish(&mut self, wire: &mut Wire, settings: &Settings, expected: &str) -> Fallible<u64> {
+        if self.pos != self.len || self.refill(wire, settings)? {
+            return Err("unexpected trailing data in substitute NAR".into());
+        }
+        if let Some(hash) = &self.file_digest {
+            if !crate::narinfo::matches_hash(expected, &hash.finish()?) {
+                return Err("compressed file hash mismatch".into());
+            }
+        }
+        Ok(self.request.received)
+    }
+}

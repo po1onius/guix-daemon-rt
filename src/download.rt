@@ -1,0 +1,118 @@
+use std::fs;
+use crate::{checked, config::Settings, derivation::Derivation, ffi, files, Fallible};
+
+#[total]
+fn field<'a>(drv: &'a Derivation, name: &str) -> &'a str {
+    drv.env.get(name).map(|value| value.as_str()).unwrap_or("")
+}
+
+#[total]
+fn simple(text: &str) -> Option<&str> {
+    let value = text.trim().strip_prefix('"')?.strip_suffix('"')?;
+    if value.contains('"') || value.contains('\\') || value.bytes().any(|b| b < 32 || b == 127) {
+        return None;
+    }
+    Some(value)
+}
+
+#[partial]
+#[unconfined]
+fn mirror_file(drv: &Derivation, name: &str, store: &str) -> Fallible<String> {
+    let Some(file) = drv.env.get(name) else { return Ok(String::new()) };
+    let path = fs::canonicalize(file)?;
+    let path = path.to_str().ok_or("镜像文件路径编码无效")?;
+    if !path.starts_with(&format!("{store}/")) || !fs::symlink_metadata(path)?.is_file() {
+        return Err(format!("镜像文件不在存储中或不是普通文件 {path}").into());
+    }
+    Ok(path.to_string())
+}
+
+#[partial]
+#[unconfined]
+fn clean_git(output: &str, recursive: bool) -> Fallible<()> {
+    files::remove(&format!("{output}/.git"))?;
+    if !recursive { return Ok(()); }
+    let mut stack = vec![std::path::PathBuf::from(output)];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_name().as_os_str().as_bytes() == b".git" {
+                fs::remove_file(path)?;
+            } else if fs::symlink_metadata(&path)?.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+pub fn run(drv: &Derivation, output: &str, settings: &Settings) -> Fallible<()> {
+    checked(ffi::guix_builtin_prepare(settings.store.as_bytes()), "内置下载需要非 root 构建身份并关闭继承的描述符")?;
+    let out = drv.fixed().ok_or("download must have a fixed-output hash")?;
+    let git = drv.builder == "builtin:git-download";
+    let encoded = field(drv, "url");
+    if encoded.is_empty() { return Err("内置下载缺少地址".into()); }
+    let methods = field(drv, "download-methods").trim();
+    let enabled = if methods.is_empty() { true } else {
+        let names = methods.strip_prefix('(').and_then(|s| s.strip_suffix(')')).ok_or("下载方式列表无效")?;
+        names.split_ascii_whitespace().any(|name| name == "upstream")
+    };
+    let mirrors = mirror_file(drv, "mirrors", &settings.store)?;
+    let content = mirror_file(drv, "content-addressed-mirrors", &settings.store)?;
+    let disarchive = mirror_file(drv, "disarchive-mirrors", &settings.store)?;
+    let commit = if git { field(drv, "commit") } else { "" };
+    let recursive = field(drv, "recursive?");
+    let mut tried = false;
+    let mut fetched = false;
+    if git {
+        if commit.is_empty() { return Err("内置 Git 下载缺少提交".into()); }
+        if !matches!(recursive, "" | "#f" | "#t") { return Err("子模块选项无效".into()); }
+        let url = simple(encoded).ok_or("Git 下载地址格式无效")?;
+        if !crate::narinfo::remote(url) && !url.starts_with("git://") {
+            return Err("Git 下载仅支持 HTTP、HTTPS 或 Git 网络地址".into());
+        }
+        if enabled {
+            if settings.debug { diagnostic!("使用 libgit2 获取固定输出 {}，子模块 {}", out.path, recursive == "#t"); }
+            tried = true;
+            let rc = ffi::guix_git_download(url.as_bytes(), commit.as_bytes(), output.as_bytes(), recursive == "#t");
+            if rc == 0 {
+                clean_git(output, recursive == "#t")?;
+                fetched = true;
+            } else {
+                files::remove(output)?;
+                if rc != -5 || methods == "(upstream)" { checked(rc, "Git 下载失败")?; }
+            }
+        }
+    } else if let Some(url) = simple(encoded) {
+        if crate::narinfo::remote(url) || url.starts_with("ftp://") {
+            if enabled {
+                if settings.debug { diagnostic!("使用 libcurl 下载固定输出 {}", out.path); }
+                tried = true;
+                let rc = ffi::guix_download_url(url.as_bytes(), output.as_bytes(), settings.trace);
+                fetched = rc == 0;
+                if rc != -5 || methods == "(upstream)" { checked(rc, "上游下载失败")?; }
+            }
+        } else if !url.starts_with("mirror://") {
+            return Err("内置下载只允许使用网络地址".into());
+        }
+    }
+    if !fetched {
+        let algorithm = out.algorithm.strip_prefix("r:").unwrap_or(&out.algorithm);
+        let mut fields = Vec::new();
+        for value in [encoded, methods, &mirrors, &content, &disarchive, output, &out.path, algorithm,
+                      &out.digest, commit, recursive, if tried { "1" } else { "0" }, if settings.trace { "1" } else { "0" }] {
+            if value.contains('\0') { return Err("下载参数包含空字节".into()); }
+            fields.extend_from_slice(value.as_bytes());
+            fields.push(0);
+        }
+        diagnostic!("正在应用 Guix 镜像规则获取 {}", out.path);
+        checked(ffi::guix_mirrors(include_str!("mirrors.scm").as_bytes(), &fields, env!("GUILE_PATH").as_bytes(),
+                                  env!("GUILE_COMPILED").as_bytes()), "无法通过镜像下载")?;
+    }
+    if !git && field(drv, "executable") == "1" { files::mode(output.as_bytes(), 0o755)?; }
+    if settings.debug { diagnostic!("内置下载完成，等待固定输出校验 {}", out.path); }
+    Ok(())
+}

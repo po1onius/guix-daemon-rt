@@ -1,0 +1,85 @@
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use crate::{config::Settings, ffi, paths, Fallible};
+
+#[derive(Drop)]
+pub struct Cache {
+    dir: String,
+    path: String,
+}
+
+impl Cache {
+    #[partial]
+    #[unconfined]
+    pub fn new(settings: &Settings, url: &str) -> Fallible<Cache> {
+        let root = match std::env::var("XDG_CACHE_HOME") {
+            Ok(value) if value.starts_with('/') => format!("{value}/guix/substitute"),
+            _ => format!("{}/substitute", settings.state),
+        };
+        let key = paths::sha256(url.as_bytes())?;
+        let shard = key.get(..2).ok_or("缓存标识符无效")?;
+        let dir = format!("{root}/narinfo-v1/{shard}");
+        let path = format!("{dir}/{key}");
+        Ok(Cache { dir, path })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn get(&self) -> Option<Vec<u8>> {
+        let mut file = OpenOptions::new().read(true).custom_flags(0o404000).open(&self.path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 4_194_308 { return None; }
+        let mut bytes = [0u8; 4];
+        file.read_exact(&mut bytes).ok()?;
+        let ttl = u32::from_le_bytes(bytes).min(129600);
+        if meta.modified().ok()?.try_elapsed().ok()?.as_secs() >= ttl as u64 { return None; }
+        let mut body = Vec::new();
+        file.take(4_194_305).read_to_end(&mut body).ok()?;
+        if body.len() as u64 != meta.len().saturating_sub(4) { return None; }
+        Some(body)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn prune(&self) -> Fallible<()> {
+        let marker = format!("{}/last-cleanup", self.dir);
+        if let Ok(meta) = fs::symlink_metadata(&marker) {
+            if meta.modified()?.try_elapsed()?.as_secs() < 86400 { return Ok(()); }
+        }
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_file() && meta.modified()?.try_elapsed()?.as_secs() > 129600 {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        OpenOptions::new().create(true).write(true).truncate(true).custom_flags(0o404000).open(marker)?;
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    fn write(&self, bytes: &[u8], ttl: u32) -> Fallible<()> {
+        fs::create_dir_all(&self.dir)?;
+        let _ = self.prune();
+        let temp = format!("{}.{}", self.path, ffi::getpid());
+        let mut file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp)?;
+        let result = file.write_all(&ttl.to_le_bytes()).and_then(|_| file.write_all(bytes))
+            .and_then(|_| file.close()).and_then(|_| fs::rename(&temp, &self.path));
+        if let Err(error) = result {
+            let _ = fs::remove_file(temp);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn put(&self, settings: &Settings, bytes: &[u8], ttl: u32) {
+        if ttl == 0 { return; }
+        if let Err(error) = self.write(bytes, ttl) {
+            if settings.debug { diagnostic!("写入替代源缓存失败，{}", error.message); }
+        }
+    }
+}

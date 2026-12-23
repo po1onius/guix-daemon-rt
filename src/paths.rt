@@ -91,7 +91,7 @@ pub fn base32(bytes: &[u8]) -> String {
 }
 
 #[total]
-fn allowed(byte: u8) -> bool
+pub fn allowed(byte: u8) -> bool
     ensures { result ≡ specs.store_byte byte }
 {
     byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'-' || byte == b'.' ||

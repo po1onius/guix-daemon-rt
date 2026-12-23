@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::ffi::OsStr;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
-use crate::{ffi, files, locks, paths, process::Agent, store::Store, wire::Wire, Fallible};
+use crate::{ffi, files, locks, paths, store::Store, wire::Wire, Fallible};
 use crate::locks::{SHARED, EXCLUSIVE};
 
 #[derive(Drop)]
@@ -36,7 +36,7 @@ impl Wire {
 }
 
 #[total]
-fn item(store: &str, target: &[u8]) -> Option<String> {
+pub fn item(store: &str, target: &[u8]) -> Option<String> {
     let rest = target.strip_prefix(store.as_bytes())?.strip_prefix(b"/")?;
     let base = rest.split(|&byte| byte == b'/').next()?;
     let name = std::str::from_utf8(base).ok()?;
@@ -235,18 +235,6 @@ impl Store {
     }
 
     #[partial]
-    #[unconfined]
-    fn busy(&self, roots: &mut HashSet<String>) -> Fallible<()> {
-        let mut agent = Agent::new(&self.settings, &["gc", "--list-busy"])?;
-        drop(agent.send);
-        for line in agent.receive.lines() {
-            if let Some(path) = item(&self.settings.store, line?.as_bytes()) { roots.insert(path); }
-        }
-        if agent.child.wait(true)? != Some(0) { return Err("guix gc --list-busy failed".into()); }
-        Ok(())
-    }
-
-    #[partial]
     fn mark(&mut self, roots: &HashSet<String>) -> Fallible<()> {
         self.db.exec("CREATE TEMP TABLE IF NOT EXISTS Seeds(id INTEGER PRIMARY KEY); CREATE TEMP TABLE IF NOT EXISTS Alive(id INTEGER PRIMARY KEY); DELETE FROM Seeds; DELETE FROM Alive;")?;
         for path in roots {
@@ -318,7 +306,7 @@ impl Store {
         for path in &request.paths { self.validate(path)?; }
         let guard = locks::gc(&self.settings.state, EXCLUSIVE)?;
         let mut roots: HashSet<String> = self.permanent()?.into_values().collect();
-        self.busy(&mut roots)?;
+        crate::busy::scan(&self.settings, &mut roots)?;
         let guards = temporary(&self.settings.state, &self.settings.store, &mut roots)?;
         let last_id = self.db.last_path_id()?.to_string();
         self.mark(&roots)?;

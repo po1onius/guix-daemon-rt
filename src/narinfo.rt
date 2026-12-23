@@ -1,0 +1,203 @@
+use std::collections::BTreeMap;
+use crate::{paths, pki, Fallible};
+
+#[derive(Drop, Clone)]
+pub struct Location {
+    pub url: String,
+    pub compression: String,
+    pub size: u64,
+    pub hash: String,
+}
+
+#[derive(Drop, Clone)]
+pub struct Substitute {
+    pub path: String,
+    pub deriver: String,
+    pub references: Vec<String>,
+    pub download: u64,
+    pub size: u64,
+    pub hash: String,
+    pub locations: Vec<Location>,
+    pub source: usize,
+}
+
+impl Substitute {
+    #[total]
+    pub fn equivalent(&self, other: &Substitute) -> bool {
+        self.path == other.path && self.hash == other.hash && self.size == other.size &&
+            self.references == other.references
+    }
+}
+
+#[total]
+pub fn matches_hash(expected: &str, digest: &[u8]) -> bool {
+    let Some((_, hash)) = expected.split_once(':') else { return false };
+    hash == paths::base32(digest) || hash.eq_ignore_ascii_case(&paths::hex(digest))
+}
+
+#[total]
+pub fn algorithm(hash: &str) -> Fallible<&str> {
+    let (name, value) = hash.split_once(':').ok_or("缺少替代项摘要算法")?;
+    let size: usize = match name {
+        "sha256" | "sha3-256" | "blake2s-256" => 32,
+        "sha512" | "sha3-512" => 64,
+        "sha1" => 20,
+        "md5" => 16,
+        _ => return Err("不支持的替代项摘要算法".into()),
+    };
+    if (value.len() == size.saturating_mul(2) && value.bytes().all(|b| b.is_ascii_hexdigit())) ||
+       (value.len() == size.saturating_mul(8).saturating_add(4) / 5 && value.bytes().all(|b| paths::ALPHABET.contains(&b))) {
+        return Ok(name);
+    }
+    Err("替代项摘要长度或编码错误".into())
+}
+
+#[total]
+fn signature(text: &str) -> Fallible<Vec<u8>> {
+    let mut fields = text.split(';');
+    if fields.next() != Some("1") || fields.next().is_none() { return Err("不支持的替代项签名版本".into()); }
+    let encoded = fields.next().ok_or("缺少替代项签名")?;
+    if fields.next().is_some() || encoded.is_empty() || encoded.len() % 4 != 0 {
+        return Err("替代项签名长度无效".into());
+    }
+    let mut bytes = Vec::new();
+    let mut padding = 0usize;
+    let mut bits = 0u8;
+    let mut value = 0u16;
+    for b in encoded.bytes() {
+        if b == b'=' {
+            padding = padding.saturating_add(1);
+            continue;
+        }
+        if padding != 0 { return Err("替代项签名填充无效".into()); }
+        let digit = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("替代项签名包含无效字符".into()),
+        };
+        value = (value << 6) | (digit as u16);
+        bits = bits.saturating_add(6);
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((value.wrapping_shr(bits as u32) % 256) as u8);
+        }
+    }
+    if padding > 2 || (value & ((1u16 << (bits % 8)) - 1)) != 0 {
+        return Err("替代项签名填充无效".into());
+    }
+    Ok(bytes)
+}
+
+#[total]
+pub fn remote(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+#[total]
+fn location(base: &str, url: &str, local: bool) -> Fallible<String> {
+    if url.is_empty() || url.bytes().any(|b| b <= 32 || b == 127) {
+        return Err("替代项地址含非法字符".into());
+    }
+    if remote(url) || (local && url.starts_with("file:///")) { return Ok(url.to_string()); }
+    if url.split('/').next().is_some_and(|head| head.contains(':')) || url.starts_with("//") {
+        return Err("替代项地址协议不受支持".into());
+    }
+    Ok(format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/')))
+}
+
+#[total]
+fn number(text: &str) -> Fallible<u64> {
+    text.parse().map_err(|_| "替代项大小无效".into())
+}
+
+#[total]
+fn parse(store: &str, path: &str, base: &str, text: &str, local: bool) -> Fallible<(Substitute, Option<(usize, Vec<u8>)>)> {
+    let mut fixed = BTreeMap::new();
+    let mut downloads: Vec<Location> = Vec::new();
+    let mut signed = None;
+    let mut offset = 0usize;
+    if text.contains('\0') { return Err("替代项元数据包含空字节".into()); }
+    for line in text.split('\n') {
+        let start = offset;
+        offset = offset.saturating_add(line.len()).saturating_add(1);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() { continue; }
+        let (key, raw) = line.split_once(':').ok_or("替代项元数据字段格式无效")?;
+        let value = raw.trim();
+        match key {
+            "StorePath" | "NarHash" | "NarSize" | "References" | "Deriver" => {
+                if signed.is_some() || fixed.insert(key, value).is_some() {
+                    return Err(format!("替代项字段 {key} 重复或位于签名之后").into());
+                }
+            }
+            "URL" => {
+                let url = location(base, value, local)?;
+                downloads.push(Location { url, compression: String::new(), size: 0, hash: String::new() });
+            }
+            "Compression" | "FileSize" | "FileHash" => {
+                let entry = downloads.last_mut().ok_or("替代项下载字段缺少地址")?;
+                match key {
+                    "Compression" if entry.compression.is_empty() => entry.compression = value.to_string(),
+                    "FileSize" if entry.size == 0 => entry.size = number(value)?,
+                    "FileHash" if entry.hash.is_empty() => {
+                        algorithm(value)?;
+                        entry.hash = value.to_string();
+                    }
+                    _ => return Err(format!("替代项下载字段 {key} 重复").into()),
+                }
+            }
+            "Signature" => {
+                if signed.is_some() { return Err("重复的替代项签名".into()); }
+                signed = Some((start, signature(value)?));
+            }
+            _ => {}
+        }
+    }
+    if fixed.get("StorePath").copied() != Some(path) { return Err("替代项存储路径不匹配".into()); }
+    let hash = *fixed.get("NarHash").ok_or("缺少替代项归档摘要")?;
+    algorithm(hash)?;
+    let size = number(fixed.get("NarSize").copied().unwrap_or("0"))?;
+    let mut references = Vec::new();
+    for name in fixed.get("References").ok_or("缺少替代项引用")?.split_ascii_whitespace() {
+        let reference = format!("{store}/{name}");
+        paths::validate(store, &reference)?;
+        references.push(reference);
+    }
+    references.sort_unstable();
+    references.dedup();
+    let mut deriver = String::new();
+    if let Some(&name) = fixed.get("Deriver") {
+        if !name.is_empty() {
+            deriver = format!("{store}/{name}");
+            paths::validate(store, &deriver)?;
+        }
+    }
+    let mut locations = Vec::new();
+    for entry in downloads {
+        let rank = match entry.compression.as_str() {
+            "zstd" => 0, "none" => 1, "gzip" => 2, "xz" => 3, "lzip" => 4, "bzip2" => 5,
+            _ => continue,
+        };
+        locations.push((rank, entry));
+    }
+    locations.sort_by_key(|(rank, _)| *rank);
+    let download = locations.first().ok_or("替代项缺少可用的下载地址")?.1.size;
+    let locations = locations.into_iter().map(|(_, location)| location).collect();
+    Ok((Substitute {
+        path: path.to_string(), deriver, references, download, size, hash: hash.to_string(), locations, source: 0,
+    }, signed))
+}
+
+#[partial]
+pub fn read(store: &str, path: &str, base: &str, bytes: &[u8], acl: &[u8], unchecked: bool) -> Fallible<(Substitute, bool)> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "替代项元数据编码无效")?;
+    let (item, signature) = parse(store, path, base, text, unchecked)?;
+    if unchecked { return Ok((item, true)); }
+    let Some((length, signature)) = signature else { return Ok((item, false)) };
+    let message = bytes.get(..length).ok_or("签名覆盖范围无效")?;
+    let digest = paths::hash("sha256", message)?;
+    Ok((item, pki::verify(acl, &signature, &digest).is_ok()))
+}

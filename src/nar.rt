@@ -33,6 +33,7 @@ fn component(name: &[u8]) -> bool
 pub enum Source<'a> {
     Socket(&'a mut Wire),
     Tunnel(&'a mut Wire, Cursor<Vec<u8>>),
+    Download(&'a mut crate::http::Reader, &'a mut Wire, &'a crate::config::Settings),
 }
 
 #[derive(Drop)]
@@ -82,6 +83,7 @@ impl<'a> Input<'a> {
     fn pull(&mut self, data: &mut [u8], contents: bool) -> Fallible<()> {
         match &mut self.source {
             Source::Socket(wire) => wire.input.read_exact(data)?,
+            Source::Download(reader, wire, settings) => reader.read_exact(wire, settings, data)?,
             Source::Tunnel(wire, cursor) => {
                 let mut left = &mut *data;
                 while !left.is_empty() {

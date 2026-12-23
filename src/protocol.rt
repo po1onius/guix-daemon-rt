@@ -210,9 +210,9 @@ impl Store {
     pub fn execute(&mut self, request: Request, wire: &mut Wire) -> Fallible<Reply> {
         use Request::*;
         match request {
-            Has(path) => Ok(Reply::Bool(!self.substitutes(wire, &[path], false)?.is_empty())),
+            Has(path) => Ok(Reply::Bool(!self.substitutes(wire, &[path])?.is_empty())),
             Query(paths, details, single) => {
-                let items = self.substitutes(wire, &paths, details)?;
+                let items = self.substitutes(wire, &paths)?;
                 if details {
                     Ok(Reply::Substitutes(items, single))
                 } else {
@@ -300,10 +300,6 @@ impl Store {
             }
             Configure(settings, user) => {
                 if let Some(name) = user { store::profile(&settings.state, wire.peer.uid, &name)?; }
-                if self.settings.options != settings.options {
-                    self.query = None;
-                    self.fetch = None;
-                }
                 if self.settings.trace != settings.trace || self.settings.timeout != settings.timeout ||
                     self.settings.silent != settings.silent || !settings.offload {
                     self.hook = None;

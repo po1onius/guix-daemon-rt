@@ -28,6 +28,45 @@ class LinuxTests(DaemonBase):
         if c.logs:
             print("构建器输出", c.logs.decode(errors="replace"), flush=True)
 
+    def test_builtin_identity(self):
+        group = os.getenv("RATTLE_TEST_GROUP")
+        options = ["--build-users-group=" + group] if group else []
+        if group:
+            self.top.chmod(0o711)
+        seen = []
+        data = b"fixed output"
+
+        def serve(handler):
+            seen.append(out.stat().st_uid)
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+
+        base = self.http({"/file": serve})
+        self.env["GUIX"] = str(self.top / "no-guix")
+        self.start(*options)
+        c = self.client()
+        drv, out = self.builtin(c, "builtin-identity", base + "/file", data)
+        if os.getuid() == 0 and not group:
+            with self.assertRaises(ProtocolError):
+                c.call(9, strings([drv]) + word(0))
+            self.assertEqual(seen, [])
+            self.assertFalse(out.exists())
+            return
+        c.call(9, strings([drv]) + word(0))
+        c.assert_word(1)
+        self.assertEqual(len(seen), 1)
+        if group:
+            import grp
+            import pwd
+            self.assertIn(pwd.getpwuid(seen[0]).pw_name, grp.getgrnam(group).gr_mem)
+        else:
+            self.assertEqual(seen[0], os.getuid())
+        self.assertNotEqual(seen[0], 0)
+        self.assertEqual(out.stat().st_uid, os.getuid())
+        self.assertEqual(out.read_bytes(), data)
+
     def test_sandbox(self):
         c = self.tools()
         source = c.add("immutable", b"abcd")
@@ -61,18 +100,20 @@ echo "$UID" > "$out"
         report = self.top / "capabilities"
         configured.write_text(f"""#!{os.environ["RATTLE_TEST_BASH"]}
 set -eu
-test "$1 $2" = "gc --list-busy"
+test "$1" = offload
+read -r request
 while read -r field value; do
     if [[ "$field" == CapAmb: ]]; then echo "$value" > "{report}"; fi
 done < /proc/self/status
+echo '# decline'
 """)
         configured.chmod(0o700)
         self.env["GUIX"] = str(configured)
-        daemon = self.start()
+        daemon = self.start("--max-jobs=0", offload=True)
         status = Path(f"/proc/{daemon.pid}/status").read_text()
         ambient = next(line.split()[1] for line in status.splitlines() if line.startswith("CapAmb:"))
         self.assertNotEqual(int(ambient, 16), 0)
-        self.client().gc(0)
+        self.declined_offload(self.client(), os.environ["RATTLE_TEST_BASH"])
         self.assertEqual(int(report.read_text().strip(), 16), 0)
 
     @unittest.skipUnless(os.getenv("RATTLE_TEST_SMALL_TMP"), "需独立的小容量临时文件系统")

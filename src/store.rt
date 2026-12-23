@@ -38,9 +38,6 @@ pub struct Store {
     pub roots: locks::Roots,
     pub hashes: BTreeMap<String, String>,
     schema_lock: File,
-    pub auth: Option<crate::process::Agent>,
-    pub query: Option<crate::process::Agent>,
-    pub fetch: Option<crate::process::Agent>,
     pub hook: Option<crate::process::Agent>,
 }
 
@@ -159,7 +156,7 @@ impl Store {
         let roots = locks::Roots::new(&settings.state)?;
         if peer.local { profile(&settings.state, peer.uid, "")?; }
         if settings.debug { diagnostic!("已打开数据库 {}/db.sqlite，模式版本 7", settings.db); }
-        Ok(Store { settings: settings.clone(), db, roots, hashes: BTreeMap::new(), schema_lock, auth: None, query: None, fetch: None, hook: None })
+        Ok(Store { settings: settings.clone(), db, roots, hashes: BTreeMap::new(), schema_lock, hook: None })
     }
 
     #[total]

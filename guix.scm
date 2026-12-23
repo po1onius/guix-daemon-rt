@@ -1,5 +1,11 @@
 (use-modules (gnu packages)
+             ((gnu packages backup) #:select (disarchive))
+             ((gnu packages bdw-gc) #:select (libgc))
              (gnu packages compression)
+             (gnu packages curl)
+             ((gnu packages guile) #:select (guile-3.0-latest))
+             ((gnu packages version-control) #:select (libgit2))
+             ((gnu packages nss) #:select (nss-certs))
              (gnu packages gnupg)
              (gnu packages containers)
              ((gnu packages linux) #:select (nftables))
@@ -18,7 +24,8 @@
       (case (stat:type stat)
         ((directory) (member name '("src" "specs" "proofs" "ffi")))
         ((regular)
-         (or (member name '("COPYING" "schema.sql" "verify.sh" "tests.py" "src/usage.txt"))
+         (or (member name '("COPYING" "schema.sql" "verify.sh" "tests.py" "test_support.py"
+                            "src/usage.txt" "src/mirrors.scm"))
              (and (string-prefix? "src/" name) (string-suffix? ".rt" name))
              (and (or (string-prefix? "specs/" name) (string-prefix? "proofs/" name))
                   (string-suffix? ".antt" name))
@@ -32,8 +39,9 @@
     (source (local-file here "daemon" #:recursive? #t #:select? build-file?))
     (build-system gnu-build-system)
     (supported-systems '("x86_64-linux"))
-    (native-inputs (list compiler python))
-    (inputs (list guix libgcrypt libgpg-error sqlite zlib bzip2 slirp4netns nftables))
+    (native-inputs (list compiler python lzip zstd))
+    (inputs (list guix libgcrypt libgpg-error sqlite zlib bzip2 slirp4netns nftables
+                  curl nss-certs xz `(,zstd "lib") libgit2 guile-3.0-latest libgc disarchive))
     (arguments
      (list
       #:strip-binaries? #f
@@ -44,8 +52,11 @@
             (lambda _
               (setenv "RATTLE_BUILD" (string-append (getcwd) "/build"))
               (setenv "CC" "gcc")
-              (setenv "CPPFLAGS" "-DHAVE_BZLIB_H -DHAVE_LIBNFTABLES")
-              (setenv "LIBS" "-lsqlite3 -lgcrypt -lz -lbz2 -lnftables")
+              (setenv "CPPFLAGS"
+                      (string-append "-I" #$(file-append guile-3.0-latest "/include/guile/3.0")
+                                     " -DHAVE_BZLIB_H -DHAVE_LIBNFTABLES -DGUIX_CA_DIRECTORY=\""
+                                     #$(file-append nss-certs "/etc/ssl/certs") "\""))
+              (setenv "LIBS" "-lsqlite3 -lgcrypt -lz -lbz2 -lnftables -lcurl -llzma -lzstd -lgit2 -lguile-3.0")
               (setenv "RATTLE_SOURCE" #$(package-source compiler))
               (setenv "RATTLE_THREADS" (number->string (min 10 (parallel-job-count))))
               (setenv "GUIX_VERSION" #$version)

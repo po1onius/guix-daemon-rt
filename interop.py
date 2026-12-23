@@ -1,6 +1,5 @@
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
-import base64
 from functools import partial
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -195,12 +194,139 @@ class InteropTests(DaemonBase):
         new.call(35, word(1) + word(0))
         new.assert_word(0)
 
+    def test_builtin_git_download(self):
+        directory = self.top / "git"
+        directory.mkdir()
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+
+        def git(work, *args):
+            return subprocess.check_output(["git", "-c", "user.name=fixture", "-c", "user.email=test@example.org",
+                                            "-c", "protocol.file.allow=always", *args], cwd=work, env=env,
+                                           timeout=10, text=True, stderr=subprocess.PIPE).strip()
+
+        def repository(name):
+            repo = directory / name
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            (repo / "tool").write_bytes(b"hello")
+            (repo / "tool").chmod(0o755)
+            (repo / "link").symlink_to("tool")
+            git(repo, "add", ".")
+            git(repo, "commit", "-q", "-m", "initial")
+            return repo
+
+        def node(path):
+            if path.is_symlink():
+                return b"".join(map(blob, ["(", "type", "symlink", "target", os.readlink(path), ")"]))
+            if path.is_file():
+                return nar(path.read_bytes(), bool(path.stat().st_mode & 0o100))[len(blob("nix-archive-1")):]
+            body = b"".join(map(blob, ["(", "type", "directory"]))
+            for entry in sorted(path.iterdir()):
+                if entry.name != ".git":
+                    body += b"".join(map(blob, ["entry", "(", "name", entry.name, "node"])) + node(entry) + blob(")")
+            return body + blob(")")
+
+        project = repository("project")
+        revision = git(project, "rev-parse", "HEAD")
+        git(project, "tag", "v1")
+        initial = blob("nix-archive-1") + node(project)
+        repository("child")
+        git(project, "submodule", "add", "-q", "../child", "deps/child")
+        git(project, "commit", "-q", "-am", "add module")
+        nested = blob("nix-archive-1") + node(project)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        server = subprocess.Popen(["git", "daemon", "--export-all", "--listen=127.0.0.1", f"--port={port}",
+                                   f"--base-path={directory}", str(directory)], env=env)
+        self.addCleanup(self.stop, server)
+        url = f"git://127.0.0.1:{port}/project"
+        for _ in range(100):
+            self.assertIsNone(server.poll())
+            try:
+                git(directory, "ls-remote", url, "HEAD")
+                break
+            except subprocess.CalledProcessError:
+                time.sleep(0.02)
+        else:
+            self.fail("等待本地 Git 服务超时")
+        self.forbid_guix()
+        self.env["PATH"] = str(self.top / "empty-bin")
+        self.start()
+        c = self.client()
+        for name, rev, archive, recursive in (
+                ("commit", revision, initial, False),
+                ("tag", "v1", initial, False),
+                ("recursive", "main", nested, True)):
+            with self.subTest(name=name):
+                drv, out = self.builtin(c, name, url, archive, commit=rev, recursive=recursive)
+                c.call(9, strings([drv]) + word(0))
+                c.assert_word(1)
+                self.assertEqual((out / "link").read_bytes(), b"hello")
+                self.assertEqual((out / "tool").stat().st_mode & 0o777, 0o555)
+                self.assertFalse(list(out.rglob(".git")))
+                if recursive:
+                    self.assertEqual((out / "deps/child/tool").read_bytes(), b"hello")
+
+    def test_guix_publish(self):
+        guix = self.env["GUIX"]
+        for key in list(self.env):
+            if key.lower().endswith("_proxy"):
+                self.env.pop(key)
+        self.env.pop("GUIX_ALLOW_UNAUTHENTICATED_SUBSTITUTES", None)
+        subprocess.run([guix, "archive", "--generate-key=(genkey (rsa (nbits 4:2048)))"],
+                       env=self.env, check=True, timeout=60)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        publish_env = self.env.copy()
+        self.forbid_guix()
+        self.start(f"--substitute-urls=http://127.0.0.1:{port}", substitutes=True)
+        c = self.client()
+        c.options()
+        contents = os.urandom(1_048_579)
+        path = c.add("publish", contents)
+        signed = c.call(16, blob(path) + word(1))
+        c.assert_word(1)
+        self.assertIn(b"(sig-val", signed[len(contents):])
+        publish = subprocess.Popen([guix, "publish", "--listen=127.0.0.1", f"--port={port}",
+                                    "-C", "zstd", "-C", "gzip", "--workers=2"], env=publish_env)
+        self.addCleanup(self.stop, publish)
+        for _ in range(200):
+            self.assertIsNone(publish.poll())
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except ConnectionError:
+                time.sleep(0.05)
+        else:
+            self.fail("等待本地 Guix 发布服务超时")
+        c.call(3, blob(path))
+        c.assert_word(1)
+        c.call(9, strings([path]) + word(1))
+        c.assert_word(1)
+        self.assertIn(b"/nar/zstd/", c.logs)
+        self.assertIn(f"@ substituter-succeeded {path}\n".encode(), c.logs)
+        self.assertEqual(Path(path).read_bytes(), contents)
+
     def test_signed_http_substitutes(self):
-        setup_signing(self.env["GUIX"], self.config)
+        guix = self.env["GUIX"]
+        setup_signing(guix, self.config)
+        self.forbid_guix()
+        signer = self.top / "sign.scm"
+        signer.write_text("""(use-modules (guix pki) (guix base16) (guix base64)
+             (gcrypt pk-crypto) (rnrs bytevectors))
+(define key (read-file-sexp %public-key-file))
+(define hash (base16-string->bytevector (cadr (command-line))))
+(define data (bytevector->hash-data hash #:key-type (key-type key)))
+(define signature (signature-sexp data (read-file-sexp %private-key-file) key))
+(display (base64-encode (string->utf8 (canonical-sexp->string signature))))
+""")
         directory = self.top / "cache-server"
         directory.mkdir()
         (directory / "nix-cache-info").write_text(f"StoreDir: {self.store}\nWantMassQuery: 0\n")
         started = []
+        queries = []
         active = set()
         overlap = threading.Event()
         lock = threading.Lock()
@@ -210,6 +336,7 @@ class InteropTests(DaemonBase):
         class Cache(SimpleHTTPRequestHandler):
             def do_GET(self):
                 if not self.path.endswith(".nar"):
+                    queries.append(self.path)
                     return super().do_GET()
                 with lock:
                     started.append(self.path)
@@ -243,36 +370,41 @@ class InteropTests(DaemonBase):
         self.start("--disable-chroot", "--substitute-urls=" + urls, substitutes=True)
         c = self.client()
         c.options([("build-max-jobs", "2")])
-        key = os.fsencode(self.top / "etc/signing-key.sec")
 
-        def publish(name, contents, refs=(), corrupt=False, signed=True, path=None):
+        def publish(name, contents, refs=(), corrupt=False, signed=True, path=None, separate=False):
             archive = nar(contents)
             if path is None:
                 path = store_path(self.store, "text" + "".join(":" + ref for ref in refs), digest(contents), name)
             references = " ".join(Path(ref).name for ref in refs)
             hashed = base32(hashlib.sha256(archive).digest())
-            body = (f"StorePath: {path}\nURL: {name}.nar\nCompression: none\nFileSize: {len(archive)}\n"
+            location = f"URL: {name}.nar\nCompression: none\nFileSize: {len(archive)}\n"
+            body = (f"StorePath: {path}\n{'' if separate else location}"
                     f"NarHash: sha256:{hashed}\nNarSize: {len(archive)}\nReferences: {references}\n"
                     "System: x86_64-linux\n").encode()
             if signed:
-                request = b"sign %d:%s 64:%s\n" % (len(key), key, digest(body).encode())
-                reply = subprocess.check_output([self.env["GUIX"], "authenticate"], input=request, env=self.env)
-                status, value = reply.split(b" ", 1)
-                self.assertEqual(status, b"0")
-                length, signature = value.split(b":", 1)
-                self.assertEqual(int(length), len(signature))
-                body += b"Signature: 1;localhost;" + base64.b64encode(signature) + b"\n"
+                signature = subprocess.check_output([guix, "repl", signer, digest(body)], env=self.env, timeout=15)
+                body += b"Signature: 1;localhost;" + signature + b"\n"
+            if separate:
+                body += location.encode()
             (directory / (Path(path).name[:32] + ".narinfo")).write_bytes(body)
             (directory / (name + ".nar")).write_bytes(nar(b"bad") if corrupt else archive)
             return path
 
         dependency = publish("dep", b"dep")
         branches = sorted([publish(name, name.encode(), [dependency]) for name in ("left", "right")])
-        output = publish("substituted", b"value", branches)
+        output = publish("substituted", b"value", branches, separate=True)
         broken = publish("corrupt", b"ok!", corrupt=True)
         unsigned = publish("unsigned", b"unauthorized", signed=False)
         c.call(3, blob(unsigned))
         c.assert_word(0)
+        extra = publish("extra", b"data", separate=True)
+        metadata = directory / (Path(extra).name[:32] + ".narinfo")
+        original = metadata.read_bytes()
+        for changed in (original + b"References: \n", original.replace(b"NarSize: ", b"NarSize: 9"),
+                        original.replace(b"URL: extra.nar", b"URL: file:///not-a-cache")):
+            metadata.write_bytes(changed)
+            c.call(3, blob(extra))
+            c.assert_word(0)
         c.call(32, strings([output, dependency]))
         self.assertEqual(c.items(), sorted([output, dependency]))
         for minor in (6, 7, 100):
@@ -285,6 +417,13 @@ class InteropTests(DaemonBase):
                 reader.assert_word(len(nar(b"value")))
             reader.call(1, blob(output))
             reader.assert_word(0)
+        self.assertEqual(queries.count("/" + Path(output).name[:32] + ".narinfo"), 1)
+        acl = self.config / "acl"
+        trusted = acl.read_bytes()
+        acl.write_bytes(b"(acl)")
+        c.call(3, blob(output))
+        c.assert_word(0)
+        acl.write_bytes(trusted)
         with self.assertRaises(ProtocolError) as error:
             c.call(10, blob(broken))
         diagnostics = str(error.exception).encode() + c.logs
@@ -318,6 +457,48 @@ class InteropTests(DaemonBase):
         self.assertEqual(Path(built).read_text(), "local\n")
         self.assertEqual(Path(target).read_bytes(), b"prebuilt")
         self.assertEqual(started.count("/cached-output.nar"), 1)
+
+        first, backup = {}, {}
+        origins = self.http(first) + " " + self.http(backup)
+        c.options([("substitute-urls", origins)])
+        fallback = publish("fallback", b"from-backup", separate=True)
+        info = "/" + Path(fallback).name[:32] + ".narinfo"
+        original = (directory / info[1:]).read_bytes()
+        first[info] = original
+        backup[info] = original
+        backup["/fallback.nar"] = nar(b"from-backup")
+        c.call(10, blob(fallback))
+        c.assert_word(1)
+        self.assertEqual(Path(fallback).read_bytes(), b"from-backup")
+
+        alternate = publish("alternate", b"equivalent", separate=True)
+        info = "/" + Path(alternate).name[:32] + ".narinfo"
+        original = (directory / info[1:]).read_bytes()
+        first[info] = b"".join(line for line in original.splitlines(keepends=True)
+                               if not line.startswith(b"Signature:"))
+        first["/alternate.nar"] = nar(b"equivalent")
+        backup[info] = original
+        c.call(10, blob(alternate))
+        c.assert_word(1)
+        self.assertEqual(Path(alternate).read_bytes(), b"equivalent")
+
+        fresh = publish("fresh", b"refresh")
+        info = "/" + Path(fresh).name[:32] + ".narinfo"
+        original = (directory / info[1:]).read_bytes()
+
+        def no_cache(handler):
+            handler.send_response(200)
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Content-Length", str(len(original)))
+            handler.end_headers()
+            handler.wfile.write(original)
+
+        first[info] = no_cache
+        c.call(3, blob(fresh))
+        c.assert_word(1)
+        del first[info]
+        c.call(3, blob(fresh))
+        c.assert_word(0)
 
     def test_restart(self):
         original, server = self.server(REFERENCE)

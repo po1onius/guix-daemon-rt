@@ -1,0 +1,90 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use crate::{checked, ffi, Fallible};
+
+const MAX_KEY: usize = 1_048_576;
+const MAX_ACL: usize = 16_777_216;
+
+#[total]
+fn directory() -> String {
+    std::env::var("GUIX_CONFIGURATION_DIRECTORY").unwrap_or_else(|_| env!("CONFIG").to_string())
+}
+
+#[partial]
+#[unconfined]
+fn read(file: File, limit: usize) -> Fallible<Vec<u8>> {
+    if !file.metadata()?.is_file() { return Err("密钥或授权列表必须是普通文件".into()); }
+    let mut bytes = Vec::new();
+    file.take((limit as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > limit { return Err("密钥或授权列表长度无效".into()); }
+    Ok(bytes)
+}
+
+#[partial]
+#[unconfined]
+fn open(path: &str) -> std::io::Result<File> {
+    OpenOptions::new().read(true).custom_flags(0o4000).open(path)
+}
+
+#[partial]
+#[unconfined]
+pub fn acl() -> Fallible<Vec<u8>> {
+    let dir = directory();
+    let path = format!("{dir}/acl");
+    match open(&path) {
+        Ok(file) => return read(file, MAX_ACL),
+        Err(error) if error.raw_os_error() == Some(2) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let key = match open(&format!("{dir}/signing-key.pub")) {
+        Ok(file) => read(file, MAX_KEY)?,
+        Err(error) if error.raw_os_error() == Some(2) => return Ok(b"(acl)".to_vec()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = vec![0; key.len().saturating_mul(3).saturating_add(1024)];
+    let n = checked(ffi::guix_initial_acl(&key, &mut bytes), "根据本地签名公钥生成授权列表")?;
+    bytes.truncate(n.cast_unsigned() as usize);
+    let temp = format!("{dir}/.acl.{}", ffi::getpid());
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o644).open(&temp)?;
+    let result = file.write_all(&bytes).and_then(|_| file.close()).and_then(|_| fs::hard_link(&temp, &path));
+    let _ = fs::remove_file(&temp);
+    match result {
+        Ok(()) => {
+            diagnostic!("已使用本地签名公钥初始化授权列表 {path}");
+            Ok(bytes)
+        }
+        Err(error) if error.raw_os_error() == Some(17) => read(open(&path)?, MAX_ACL),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn sign(digest: &[u8]) -> Fallible<Vec<u8>> {
+    let dir = directory();
+    let key = format!("{dir}/signing-key.sec");
+    let secret = OpenOptions::new().read(true).custom_flags(0o404000).open(&key)?;
+    let meta = secret.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 {
+        return Err(format!("file '{key}' should be secret (inaccessible to everybody else)!").into());
+    }
+    let public = read(open(&format!("{dir}/signing-key.pub"))?, MAX_KEY)?;
+    let mut signature = vec![0; public.len().saturating_mul(4).saturating_add(4096)];
+    let n = checked(ffi::guix_sign(secret.as_raw_fd(), &public, digest, &mut signature), "归档签名失败，请检查密钥对")?;
+    signature.truncate(n.cast_unsigned() as usize);
+    Ok(signature)
+}
+
+#[partial]
+pub fn verify(acl: &[u8], signature: &[u8], digest: &[u8]) -> Fallible<()> {
+    match ffi::guix_verify(acl, signature, digest) {
+        0 => Ok(()),
+        -13 => Err("unauthorized public key".into()),
+        -84 => Err("signed hash doesn't match actual contents of imported archive".into()),
+        -74 => Err("corrupt signature data".into()),
+        -129 => Err("invalid signature".into()),
+        code => Err(format!("签名或授权列表格式无效，错误码 {code}").into()),
+    }
+}

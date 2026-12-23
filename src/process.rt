@@ -118,11 +118,17 @@ pub fn exec(path: &str, args: &[String], env: &BTreeMap<String, String>) -> Fall
         if key.contains('=') { return Err("环境变量名不能包含等号".into()); }
         append(&mut variables, &format!("{key}={value}"))?;
     }
+    prepare()?;
+    checked(ffi::guix_exec(path.as_bytes(), &arguments, &variables), &format!("执行 {path}"))?;
+    Ok(())
+}
+
+#[partial]
+pub fn prepare() -> Fallible<()> {
     checked(ffi::guix_restore_affinity(), "恢复 CPU 亲和性")?;
     let ambient = ffi::guix_clear_ambient();
     if ambient != -22 { checked(ambient, "清除辅助进程继承的环境能力")?; }
     checked(ffi::guix_default_signals(), "复位信号")?;
-    checked(ffi::guix_exec(path.as_bytes(), &arguments, &variables), &format!("执行 {path}"))?;
     Ok(())
 }
 
@@ -154,6 +160,7 @@ impl Agent {
         let mut argv = vec![settings.guix.clone()];
         for &arg in args { argv.push(arg.to_string()); }
         let mut env = environment();
+        env.insert("NIX_STORE_DIR".to_string(), settings.store.clone());
         if let Some(socket) = settings.listen.iter().find(|address| address.starts_with('/')) {
             env.insert("GUIX_DAEMON_SOCKET".to_string(), socket.clone());
         }
@@ -165,13 +172,11 @@ impl Agent {
         let command = args.first().copied().unwrap_or("");
         if settings.debug { diagnostic!("正在启动 Guix 辅助进程 {command}"); }
         let Some(child) = fork()? else {
-            let err = if command == "authenticate" || command == "gc" { 2 } else { output.as_raw_fd() };
-            let result = redirect(input.as_raw_fd(), output.as_raw_fd(), err, Some(extra.as_raw_fd()));
+            let result = redirect(input.as_raw_fd(), output.as_raw_fd(), output.as_raw_fd(), Some(extra.as_raw_fd()));
             if let Err(error) = result { finish(Err(error)); }
             finish(exec(&settings.guix, &argv, &env));
         };
-        let (reply, other) = if command == "substitute" { (logs, read) } else { (read, logs) };
-        Ok(Agent { child, send, receive: BufReader::new(reply), other, closed: false, line: Vec::new() })
+        Ok(Agent { child, send, receive: BufReader::new(read), other: logs, closed: false, line: Vec::new() })
     }
 
     #[partial]
@@ -183,19 +188,14 @@ impl Agent {
         Ok(())
     }
 
-    pub fn descriptors(&self, fds: &mut Vec<i32>) {
+    fn descriptors(&self, fds: &mut Vec<i32>) {
         if !self.closed { fds.push(self.other.as_raw_fd()); }
         fds.push(self.receive.get_ref().as_raw_fd());
     }
 
-    pub fn ready(&self, fd: i32) -> bool {
-        !self.receive.buffer().is_empty() || self.receive.get_ref().as_raw_fd() == fd ||
-            (!self.closed && self.other.as_raw_fd() == fd)
-    }
-
     #[partial]
     #[unconfined]
-    pub fn progress(&mut self, wire: &mut Wire, fd: i32) -> Fallible<Option<String>> {
+    fn progress(&mut self, wire: &mut Wire, fd: i32) -> Fallible<Option<String>> {
         if fd == self.other.as_raw_fd() {
             let mut buffer = [0u8; 8192];
             let n = self.other.read(&mut buffer)?;
@@ -234,7 +234,9 @@ impl Agent {
 pub fn discover(settings: &Settings) -> Fallible<()> {
     let Some(child) = fork()? else {
         let args = ["guix".to_string(), "discover".to_string()];
-        finish(exec(&settings.guix, &args, &environment()));
+        let mut env = environment();
+        env.insert("NIX_STORE_DIR".to_string(), settings.store.clone());
+        finish(exec(&settings.guix, &args, &env));
     };
     if settings.debug { diagnostic!("启动本地替代源发现进程 {}", child.pid); }
     child.detach();

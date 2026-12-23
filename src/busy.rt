@@ -1,0 +1,99 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader};
+use std::path::Path;
+use crate::{config::Settings, gc, paths, Fallible};
+
+#[total]
+fn environment(store: &str, field: &[u8], roots: &mut HashSet<String>) {
+    let Some(equal) = field.iter().position(|&b| b == b'=') else { return };
+    let Some(value) = field.get(equal.saturating_add(1)..) else { return };
+    for (offset, &b) in value.iter().enumerate() {
+        if b != b'/' { continue; }
+        let Some(path) = value.get(offset..) else { continue };
+        let Some(base) = path.strip_prefix(store.as_bytes()).and_then(|rest| rest.strip_prefix(b"/")) else { continue };
+        let len = base.iter().take_while(|&&b| paths::allowed(b)).count();
+        let Some(raw) = base.get(..len) else { continue };
+        if let Ok(name) = std::str::from_utf8(raw) {
+            let path = format!("{store}/{name}");
+            if paths::name(store, &path).is_some() { roots.insert(path); }
+        }
+    }
+}
+
+#[partial]
+fn transient(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(1 | 2 | 3 | 13))
+}
+
+#[partial]
+#[unconfined]
+fn link(store: &str, file: &Path, roots: &mut HashSet<String>) -> io::Result<()> {
+    match fs::read_link(file) {
+        Ok(target) => {
+            if let Some(path) = gc::item(store, target.as_os_str().as_bytes()) { roots.insert(path); }
+        }
+        Err(error) if transient(&error) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn records(store: &str, file: &Path, env: bool, roots: &mut HashSet<String>) -> io::Result<()> {
+    let mut reader = BufReader::new(File::open(file)?);
+    let mut line = Vec::new();
+    let delimiter = if env { 0 } else { b'\n' };
+    loop {
+        line.clear();
+        if reader.read_until(delimiter, &mut line)? == 0 { break; }
+        if env {
+            environment(store, &line, roots);
+        } else if let Some(start) = line.iter().position(|&b| b == b'/') {
+            if let Some(path) = line.get(start..) {
+                let path = path.strip_suffix(b"\n").unwrap_or(path);
+                if let Some(root) = gc::item(store, path) { roots.insert(root); }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn descriptors(store: &str, dir: &Path, roots: &mut HashSet<String>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        link(store, &entry?.path(), roots)?;
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+pub fn scan(settings: &Settings, roots: &mut HashSet<String>) -> Fallible<()> {
+    let store = settings.store.as_str();
+    let before = roots.len();
+    let mut scanned = 0usize;
+    let mut skipped = 0usize;
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if !entry.file_name().as_os_str().as_bytes().iter().all(|b| b.is_ascii_digit()) { continue; }
+        let dir = entry.path();
+        scanned = scanned.saturating_add(1);
+        link(store, &dir.join("exe"), roots)?;
+        link(store, &dir.join("cwd"), roots)?;
+        for result in [descriptors(store, &dir.join("fd"), roots),
+                       records(store, &dir.join("maps"), false, roots),
+                       records(store, &dir.join("environ"), true, roots)] {
+            if let Err(error) = result {
+                if !transient(&error) { return Err(format!("扫描进程引用失败 {}: {error}", dir.to_str().unwrap_or("/proc")).into()); }
+                skipped = skipped.saturating_add(1);
+            }
+        }
+    }
+    if settings.debug {
+        diagnostic!("垃圾回收扫描 {scanned} 个进程，新增 {} 个活动根，跳过 {skipped} 个已消失或无权读取的文件", roots.len().saturating_sub(before));
+    }
+    Ok(())
+}

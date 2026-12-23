@@ -115,6 +115,7 @@ app=(--crate-name daemon --env "daemon/SCHEMA=$(cat "${GUIX_SCHEMA:-$src/schema.
 app+=(--env "daemon/CONFIG=${GUIX_CONFIG:-/etc/guix}")
 app+=(--env "daemon/BZIP2=${GUIX_BZIP2:-yes}")
 app+=(--env "daemon/STORE=${GUIX_STORE:-/gnu/store}" --env "daemon/STATE=${GUIX_STATE:-/var/guix}" --env "daemon/LOG=${GUIX_LOG:-/var/log/guix}" --env "daemon/BIN=${GUIX_BIN:-/usr/local/bin}" --env "daemon/SYSTEM=${GUIX_SYSTEM:-x86_64-linux}" --env "daemon/VERSION=${GUIX_VERSION:-development}" --env "daemon/URLS=${GUIX_URLS:-https://bordeaux.guix.gnu.org https://ci.guix.gnu.org}" --env "daemon/OFFLOAD=${GUIX_OFFLOAD:-yes}" --env "daemon/SLIRP=${SLIRP4NETNS:-slirp4netns}")
+app+=(--env "daemon/GUILE_PATH=${GUILE_LOAD_PATH:-}" --env "daemon/GUILE_COMPILED=${GUILE_LOAD_COMPILED_PATH:-}")
 proof=(--spec "Lib.antt=$src/specs/Lib.antt" --antt "Lib.antt=$src/proofs/Lib.antt"
        --antt "Invariants.antt=$src/proofs/Invariants.antt")
 
@@ -143,7 +144,7 @@ build_daemon() {
     printf '正在连接外部 C 库\n'
     "$compiler" object "${app[@]}" --baseline "${interfaces[@]}" --threads "$threads" --output "$out/daemon.rto" "$main"
     "$compiler" imports "${app[@]}" --output "$out/imports.o" "${objects[@]}" "$out/daemon.rto"
-    "${CC:-cc}" -O2 -Wall -Wextra -std=gnu11 ${CPPFLAGS--DHAVE_BZLIB_H} ${CFLAGS:-} "$out/imports.o" "$src"/ffi/*.c ${LDFLAGS:-} -o "$out/image" ${LIBS:--lsqlite3 -lgcrypt -lz -lbz2} -pthread
+    "${CC:-cc}" -O2 -Wall -Wextra -std=gnu11 ${CPPFLAGS--DHAVE_BZLIB_H} ${CFLAGS:-} "$out/imports.o" "$src"/ffi/*.c ${LDFLAGS:-} -o "$out/image" ${LIBS:--lsqlite3 -lgcrypt -lz -lbz2 -lcurl -llzma -lzstd -lgit2 -lguile-3.0} -pthread
     printf '正在核对最终证明和 FFI 假设\n'
     "$compiler" verdict "$@" "${app[@]}" "${checked[@]}" --output "$out/guix-daemon" --image "$out/image" "${axioms[@]}" --foreign-stack 524288 "${theorems[@]}" "$out/daemon.theorem"
     awk -v RS='' '/^axiom / {
